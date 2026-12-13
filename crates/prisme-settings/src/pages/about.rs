@@ -12,6 +12,17 @@ pub fn show(s: &mut Settings, ui: &mut Ui) {
         note(ui, &format!("Windows build {}", prisme_win::accent::windows_build()));
     });
     ui.add_space(12.0);
+    card(ui, "Mise à jour", |ui| {
+        note(ui, "Télécharge et installe la dernière version publiée sur GitHub. Vos réglages sont conservés ; le dock et cette fenêtre se ferment pendant l'installation, puis le dock redémarre.");
+        ui.add_space(4.0);
+        if primary_button(ui, "Mettre à jour Prisme").clicked() {
+            match sys::run_update() {
+                Ok(()) => s.notify("Mise à jour lancée…"),
+                Err(e) => s.notify_error(&format!("Impossible de lancer la mise à jour : {e}")),
+            }
+        }
+    });
+    ui.add_space(12.0);
     card(ui, "Dossiers", |ui| {
         row(ui, "Paramètres", &s.store.root().display().to_string(), |ui| {
             if ui.button("Ouvrir").clicked() {

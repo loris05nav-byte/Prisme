@@ -46,6 +46,17 @@ pub fn stop_dock() {
     shell::post_to_class("Prisme.DockHost", 0x8000 + 4, 0);
 }
 
+/// Lance la commande d'installation (télécharge et installe la dernière version) dans une
+/// fenêtre PowerShell visible. Le script ferme le dock et cette fenêtre, puis relance le dock.
+pub fn run_update() -> Result<(), String> {
+    const CMD: &str = "irm https://raw.githubusercontent.com/loris05nav-byte/prisme/main/install.ps1 | iex; Start-Sleep 4";
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", CMD])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub fn open_folder(p: &std::path::Path) {
     let _ = std::fs::create_dir_all(p);
     let _ = shell::open(&p.to_string_lossy(), "");

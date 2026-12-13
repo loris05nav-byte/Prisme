@@ -24,6 +24,13 @@ pub fn foreground_covers(monitor: RECT, own_pid: u32) -> bool {
         if windows::Win32::UI::WindowsAndMessaging::IsZoomed(fg).as_bool() {
             return false;
         }
+        // Les applis à barre de titre maison (Discord, Spotify…) « s'agrandissent » en se
+        // redimensionnant à la zone de travail, donc à tout l'écran quand rien n'est réservé :
+        // elles gardent un cadre redimensionnable, contrairement aux jeux et vidéos plein écran.
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, WS_THICKFRAME};
+        if GetWindowLongPtrW(fg, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 {
+            return false;
+        }
         let mut r = RECT::default();
         if GetWindowRect(fg, &mut r).is_err() {
             return false;
