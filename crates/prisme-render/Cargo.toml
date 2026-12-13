@@ -1,0 +1,13 @@
+[package]
+name = "prisme-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rendu GPU : Direct3D 11 + DirectComposition + Direct2D/DirectWrite, peinture du verre."
+
+[dependencies]
+prisme-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-numerics = "0.3.1"

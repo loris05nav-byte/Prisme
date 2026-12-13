@@ -1,0 +1,103 @@
+# Prisme
+
+Dock et barre des tâches de remplacement pour **Windows 10 et 11** (64 bits), écrit en Rust natif.
+Verre rendu par le GPU, animations fluides, consommation minimale, et la barre Windows
+d'origine toujours récupérable.
+
+> Projet indépendant, inspiré du concept de Lucent Obsidian (MIT) sans en reprendre le code ni
+> l'identité graphique.
+
+## Installation : une seule commande
+
+Ouvrez **PowerShell** ou **l'invite de commandes** (touche Windows, tapez `powershell` ou `cmd`,
+Entrée), collez cette ligne, puis appuyez sur Entrée :
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/loris05nav-byte/prisme/main/install.ps1 | iex"
+```
+
+Aucun outil à installer avant, aucun droit administrateur nécessaire. La commande :
+
+1. télécharge la dernière version publiée (onglet *Releases*) ;
+2. vérifie les empreintes SHA-256 des exécutables ;
+3. les installe dans `%LOCALAPPDATA%\Programs\Prisme` (pour votre compte seulement) ;
+4. crée les réglages recommandés (sauf si vous avez déjà une configuration), le démarrage
+   automatique et deux raccourcis dans le menu Démarrer : **Prisme** et **Paramètres de Prisme** ;
+5. lance le dock.
+
+La même commande sert à **mettre à jour** : relancez-la, vos réglages sont conservés.
+
+Configuration requise : Windows 10 version 1803 ou plus récente, ou Windows 11, en 64 bits. La
+fenêtre des paramètres utilise OpenGL (présent sur tout PC avec un pilote graphique ; certaines
+machines virtuelles sans accélération graphique ne peuvent pas l'ouvrir).
+
+## Ce que vous obtenez
+
+Avec les réglages installés par la commande :
+
+- **Sur le bureau** (aucune application ouverte) : une barre plate, pleine largeur, collée en bas
+  de l'écran. Les icônes sont à gauche, l'horloge et le bouton ⚙ à droite, comme la barre de
+  Windows. La barre Windows d'origine est masquée.
+- **Dès qu'une application est ouverte** : l'application s'ouvre agrandie et la barre se
+  transforme, avec une animation, en petit dock flottant, arrondi et transparent, qui glisse
+  sous le bord de l'écran. Descendez la souris tout en bas de l'écran pour le faire revenir : il
+  reste là tant que la souris est dessus ou contre le bord.
+- **Vos applications épinglées** dans la barre Windows sont ajoutées au dock automatiquement.
+- **Réorganiser les icônes** : glissez-déposez-les. Un faisceau lumineux montre où l'icône va se
+  poser, puis les icônes glissent vers leur nouvelle place.
+- Au survol, les icônes grossissent un peu, sans sortir de la barre.
+
+Tout se règle dans **Paramètres de Prisme** (bouton ⚙ du dock, clic droit sur le dock, ou menu
+Démarrer), page **Barre des tâches** : pleine largeur, alignement des icônes, mode flottant (jamais,
+avec une application ouverte, ou sauf application agrandie), masquage, taille, arrondi, opacité…
+Les changements s'appliquent en direct. Liste complète des réglages : [docs/PARAMETRES.md](docs/PARAMETRES.md).
+
+## Récupérer la barre des tâches Windows
+
+- **Raccourci d'urgence** : `Ctrl + Alt + Maj + R`.
+- **Menu du dock** : clic droit → « Restaurer la barre des tâches Windows ».
+- **Paramètres** : page Barre des tâches → « Barre des tâches Windows » → Garder.
+
+Prisme mémorise l'état d'origine avant toute modification et le restaure s'il est fermé, s'il
+plante ou s'il se fige (un processus gardien surveille le dock). Détails et procédure manuelle :
+[docs/RECUPERATION.md](docs/RECUPERATION.md).
+
+## Désinstaller : une seule commande
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/loris05nav-byte/prisme/main/uninstall.ps1 | iex"
+```
+
+Remet la barre Windows en place, puis supprime le démarrage automatique, les raccourcis, les
+exécutables et la configuration.
+
+## Compiler soi-même
+
+Seulement pour modifier le code. Il faut [Rust](https://rustup.rs) et, sous Windows, les
+« Visual Studio Build Tools » (composant *Desktop development with C++*, proposé par
+`rustup-init.exe`).
+
+```powershell
+cargo build --release -p prisme-dock -p prisme-settings
+cargo test -p prisme-core
+```
+
+Les exécutables sont dans `target\release\`. Plus de détails : [docs/INSTALLATION.md](docs/INSTALLATION.md).
+
+## Organisation du code
+
+| Crate | Rôle |
+|---|---|
+| `prisme-core` | Configuration, thèmes, stockage atomique, géométrie et animations. Sans dépendance Windows, testé sur toute plateforme. |
+| `prisme-win` | Intégration Windows : barre des tâches, appbar, fenêtres ouvertes, icônes, écrans, démarrage automatique. |
+| `prisme-render` | Rendu : Direct3D 11 + DirectComposition + Direct2D/DirectWrite, peinture du verre. |
+| `prisme-dock` | L'exécutable du dock (un dock par écran) et son gardien. |
+| `prisme-settings` | L'application de paramètres. |
+
+Documentation : [paramètres](docs/PARAMETRES.md) · [récupération](docs/RECUPERATION.md) ·
+[architecture](docs/ARCHITECTURE.md) · [performances](docs/PERFORMANCES.md) ·
+[feuille de route](docs/FEUILLE_DE_ROUTE.md)
+
+## Licence
+
+MIT, voir [LICENSE](LICENSE).

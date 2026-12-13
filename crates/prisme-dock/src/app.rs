@@ -1,0 +1,1019 @@
+//! État global du dock, fenêtre hôte (messages système) et actions.
+//!
+//! Tout se passe sur un seul thread d'interface, piloté par les événements Windows :
+//! aucune boucle de sondage, aucun thread qui tourne à vide.
+
+use crate::dock::{Dock, Drag, Look, TIMER_ANIM, TIMER_HIDE};
+use crate::items::{self, Kind};
+use prisme_core::{Config, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
+use prisme_render::{Gpu, IconCache};
+use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, windows_list};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Controls::WM_MOUSELEAVE,
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
+        WindowsAndMessaging::*,
+    },
+};
+use windows::core::{PCWSTR, w};
+
+pub const HOST_CLASS: &str = "Prisme.DockHost";
+pub const WM_APP_RELOAD: u32 = WM_APP + 1;
+pub const WM_APP_APPBAR: u32 = WM_APP + 2;
+pub const WM_APP_TASKBAR_RESTORED: u32 = WM_APP + 3;
+pub const WM_APP_QUIT: u32 = WM_APP + 4;
+
+const TIMER_REFRESH: usize = 10;
+const TIMER_CLOCK: usize = 11;
+const TIMER_RELOAD: usize = 12;
+/// Surveille l'agrandissement des fenêtres (aucun message Windows ne le signale, ~4 fois/s)
+/// et la souris contre le bord pour le masquage automatique (~16 fois/s).
+const TIMER_ZOOM: usize = 14;
+const TIMER_DISPLAY: usize = 13;
+
+const CMD_OPEN: usize = 1;
+const CMD_PIN: usize = 2;
+const CMD_UNPIN: usize = 3;
+const CMD_REVEAL: usize = 4;
+const CMD_CLOSE: usize = 5;
+const CMD_SETTINGS: usize = 50;
+const CMD_TASKMGR: usize = 51;
+const CMD_RESTORE_TASKBAR: usize = 52;
+const CMD_QUIT: usize = 53;
+const CMD_WINDOW: usize = 100;
+
+pub struct App {
+    pub store: Store,
+    pub config: Config,
+    pub gpu: Option<Gpu>,
+    pub icons: IconCache,
+    pub windows: Vec<windows_list::WindowInfo>,
+    pub foreground: isize,
+    pub docks: Vec<Dock>,
+    pub host: HWND,
+    pub own_pid: u32,
+    pub on_battery: bool,
+    pub win11: bool,
+    shell_msg: u32,
+    taskbar_created_msg: u32,
+    resolved: HashMap<String, String>,
+    /// Fenêtres déjà vues (`None` avant la première liste).
+    seen_windows: Option<HashSet<isize>>,
+    zoom_ticks: u32,
+    guardian: Option<std::process::Child>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Accès à l'état global. Si l'état est déjà emprunté (message reçu pendant un traitement),
+/// renvoie `None` : le message est alors traité par défaut, jamais de double emprunt.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Action à exécuter une fois l'état relâché (menus modaux, boucles de messages imbriquées).
+enum After {
+    None,
+    Menu { dock: usize, item: Option<usize>, at: POINT },
+}
+
+fn instance() -> windows::Win32::Foundation::HINSTANCE {
+    unsafe { GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default() }
+}
+
+fn register_class(name: PCWSTR, proc_: WNDPROC) {
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: proc_,
+        hInstance: instance(),
+        lpszClassName: name,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        ..Default::default()
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::core::Result<()> {
+    register_class(w!("Prisme.DockHost"), Some(host_proc));
+    register_class(w!("Prisme.Dock"), Some(content_proc));
+    register_class(w!("Prisme.Glass"), Some(backdrop_proc));
+    let host = unsafe {
+        CreateWindowExW(WS_EX_TOOLWINDOW, w!("Prisme.DockHost"), w!("Prisme"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
+    };
+    let shell_msg = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    unsafe {
+        let _ = RegisterShellHookWindow(host);
+    }
+    if let Some(w) = warning {
+        paths::log(&w);
+    }
+    let gpu = Gpu::new().map_err(|e| {
+        paths::log(&format!("GPU indisponible : {e}"));
+        e
+    })?;
+    let app = App {
+        store,
+        config,
+        gpu: Some(gpu),
+        icons: IconCache::new(96),
+        windows: Vec::new(),
+        foreground: 0,
+        docks: Vec::new(),
+        host,
+        own_pid: std::process::id(),
+        on_battery: process::on_battery(),
+        win11: accent::is_win11(),
+        shell_msg,
+        taskbar_created_msg,
+        resolved: HashMap::new(),
+        seen_windows: None,
+        zoom_ticks: 0,
+        guardian: None,
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    with(|app| {
+        app.apply_system_settings();
+        app.refresh_windows();
+        app.rebuild_docks();
+        app.schedule_clock();
+        unsafe { SetTimer(Some(app.host), TIMER_ZOOM, 60, None) };
+    });
+    Ok(())
+}
+
+mod accent {
+    pub fn is_win11() -> bool {
+        prisme_win::accent::windows_build() >= 22000
+    }
+}
+
+impl App {
+    fn look(&self, dock: &Dock) -> Look {
+        dock.floated(Look::new(&self.config, &dock.eff, self.win11))
+    }
+
+    fn resolve(&mut self, path: &str) -> String {
+        if let Some(r) = self.resolved.get(path) {
+            return r.clone();
+        }
+        let expanded = shell::expand(path);
+        let r = if expanded.to_lowercase().ends_with(".lnk") { shell::resolve_shortcut(&expanded).unwrap_or(expanded) } else { expanded };
+        self.resolved.insert(path.to_string(), r.clone());
+        r
+    }
+
+    /// Réglages qui touchent Windows : barre des tâches, démarrage automatique, gardien.
+    fn apply_system_settings(&mut self) {
+        let mode = self.config.general.taskbar_mode;
+        if mode != TaskbarMode::Keep {
+            self.ensure_guardian();
+        }
+        taskbar::apply(mode);
+        if let Ok(exe) = std::env::current_exe() {
+            if autostart::is_enabled() != self.config.general.autostart {
+                if let Err(e) = autostart::set(self.config.general.autostart, &exe) {
+                    paths::log(&format!("démarrage automatique : {e}"));
+                }
+            }
+        }
+    }
+
+    fn ensure_guardian(&mut self) {
+        if let Some(child) = self.guardian.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            match std::process::Command::new(exe).arg("--guardian").arg(self.own_pid.to_string()).spawn() {
+                Ok(c) => self.guardian = Some(c),
+                Err(e) => paths::log(&format!("gardien non lancé : {e}")),
+            }
+        }
+    }
+
+    /// Ajoute au dock les applications épinglées à la barre Windows (dossier « User Pinned »,
+    /// aussi rempli par « Épingler à la barre des tâches » du menu Démarrer). Chaque raccourci
+    /// n'est importé qu'une fois, et pas s'il lance une application déjà épinglée.
+    fn import_windows_pins(&mut self) {
+        if !self.config.dock.import_windows_pins {
+            return;
+        }
+        let Ok(appdata) = std::env::var("APPDATA") else { return };
+        let dir = std::path::Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let mut lnks: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+            .filter(|p| !self.config.imported_pins.contains(&file_key(p)))
+            .collect();
+        if lnks.is_empty() {
+            return;
+        }
+        lnks.sort();
+        let pinned = self.config.pinned.clone();
+        let mut existing: HashSet<String> = pinned.iter().map(|p| self.resolve(&p.path).to_lowercase()).collect();
+        for lnk in lnks {
+            self.config.imported_pins.push(file_key(&lnk));
+            let path = lnk.to_string_lossy().into_owned();
+            let target = self.resolve(&path).to_lowercase();
+            // Raccourci sans programme cible (ex. « File Explorer », dossier spécial du shell) :
+            // impossible de savoir s'il double un épinglé existant, on ne l'importe pas.
+            if target.ends_with(".lnk") {
+                continue;
+            }
+            if existing.insert(target) {
+                let name = lnk.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                paths::log(&format!("épinglé importé de la barre Windows : {name}"));
+                self.config.pinned.push(PinnedApp::new(&name, &path));
+            }
+        }
+        self.save();
+    }
+
+    pub fn refresh_windows(&mut self) {
+        self.import_windows_pins();
+        self.windows = windows_list::list(self.own_pid);
+        let fg = windows_list::foreground().0 as isize;
+        let fg_changed = fg != self.foreground;
+        self.foreground = fg;
+        let config = self.config.clone();
+        let windows = self.windows.clone();
+        let mut resolve = |p: &str| self.resolve(p);
+        let items = items::build(&config, &windows, &mut resolve);
+        let mut changed = fg_changed;
+        self.maximize_new_windows();
+        self.update_floating();
+        for d in &mut self.docks {
+            if d.items != items {
+                d.items = items.clone();
+                changed = true;
+            }
+            // L'élément survolé peut avoir changé d'indice : on recalcule au prochain mouvement.
+            d.hover = d.hover.filter(|&i| i < d.items.len());
+        }
+        if let Some(gpu) = self.gpu.as_ref() {
+            for d in &self.docks {
+                d.ensure_icons(gpu, &mut self.icons);
+            }
+        }
+        // Rien de visible n'a changé (ex. titre d'onglet) : aucune image à produire.
+        if changed {
+            self.redraw_all();
+        }
+    }
+
+    /// Agrandit les fenêtres apparues depuis le dernier passage (pas celles déjà ouvertes
+    /// au lancement de Prisme : on ne réarrange pas le bureau de l'utilisateur).
+    fn maximize_new_windows(&mut self) {
+        let now: HashSet<isize> = self.windows.iter().map(|w| w.hwnd).collect();
+        if let Some(seen) = &self.seen_windows {
+            if self.config.dock.maximize_apps {
+                for w in self.windows.iter().filter(|w| !seen.contains(&w.hwnd) && !w.minimized) {
+                    windows_list::maximize_if_resizable(w.handle());
+                }
+            }
+        }
+        self.seen_windows = Some(now);
+    }
+
+    /// Barre flottante ou collée au bord, selon les fenêtres de chaque écran. Appelé à chaque
+    /// changement de fenêtres et régulièrement (Windows ne signale pas l'agrandissement).
+    fn update_floating(&mut self) {
+        let d = &self.config.dock;
+        let when = d.float_when;
+        let autohide = d.float_autohide && !d.reserve_space && when == FloatWhen::AppOpen;
+        for dock in &mut self.docks {
+            let mon = dock.monitor.hmonitor();
+            let mut here = self.windows.iter().filter(|w| windows_list::on_monitor(w.handle(), mon) && !windows_list::is_minimized(w.handle()));
+            let float = match when {
+                FloatWhen::Never => false,
+                FloatWhen::AppOpen => here.next().is_some(),
+                FloatWhen::NotMaximized => !here.any(|w| windows_list::is_maximized(w.handle())),
+            };
+            dock.set_floating(float, autohide);
+        }
+    }
+
+    pub fn rebuild_docks(&mut self) {
+        for mut d in self.docks.drain(..) {
+            d.destroy();
+        }
+        self.icons.clear();
+        let config = self.config.clone();
+        for m in monitors::all() {
+            let eff = config.effective(&m.device, self.on_battery);
+            if !eff.enabled {
+                continue;
+            }
+            let (content, backdrop) = unsafe {
+                let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+                let backdrop = CreateWindowExW(ex, w!("Prisme.Glass"), w!("Prisme Glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance()), None);
+                let content = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | WS_EX_ACCEPTFILES, w!("Prisme.Dock"), w!("Prisme Dock"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance()), None);
+                match (content, backdrop) {
+                    (Ok(c), Ok(b)) => (c, b),
+                    _ => {
+                        paths::log("création des fenêtres du dock impossible");
+                        continue;
+                    }
+                }
+            };
+            unsafe { DragAcceptFiles(content, true) };
+            let mut dock = Dock::new(m, eff, content, backdrop);
+            let look = Look::new(&config, &dock.eff, self.win11);
+            dock.init_visibility(&look);
+            dock.apply_backdrop(&config);
+            if config.dock.reserve_space || config.dock.hide_on_fullscreen {
+                dock.appbar = appbar::register(content, WM_APP_APPBAR);
+            }
+            dock.refresh_area();
+            self.docks.push(dock);
+        }
+        self.update_reservations();
+        self.refresh_windows();
+    }
+
+    fn update_reservations(&mut self) {
+        let config = self.config.clone();
+        for d in &mut self.docks {
+            let look = Look::new(&config, &d.eff, self.win11);
+            let want = config.dock.reserve_space && config.dock.visibility == Visibility::Always && d.appbar;
+            if want {
+                let t = d.reserve_thickness(&look);
+                appbar::reserve(d.content, d.edge(), d.monitor.rect, t);
+                d.reserved = t;
+            } else if d.reserved > 0 {
+                appbar::reserve(d.content, d.edge(), d.monitor.rect, 0);
+                d.reserved = 0;
+            }
+            d.refresh_area();
+        }
+    }
+
+    pub fn redraw_all(&mut self) {
+        for i in 0..self.docks.len() {
+            self.redraw(i);
+        }
+    }
+
+    pub fn redraw(&mut self, i: usize) {
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let look = self.look(&self.docks[i]);
+        let fg = self.foreground;
+        if let Err(e) = self.docks[i].draw(gpu, &mut self.icons, &look, fg) {
+            paths::log(&format!("rendu interrompu ({e}), recréation des ressources GPU"));
+            self.recover_gpu();
+        }
+    }
+
+    /// Perte du périphérique GPU (mise à jour de pilote, veille) : tout est recréé.
+    fn recover_gpu(&mut self) {
+        for d in &mut self.docks {
+            d.drop_surface();
+            d.reset_fonts();
+        }
+        self.icons.clear();
+        self.gpu = None;
+        match Gpu::new() {
+            Ok(g) => {
+                self.gpu = Some(g);
+                for d in &self.docks {
+                    d.ensure_icons(self.gpu.as_ref().unwrap(), &mut self.icons);
+                }
+            }
+            Err(e) => paths::log(&format!("GPU toujours indisponible : {e}")),
+        }
+    }
+
+    fn schedule_clock(&mut self) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let ms = if self.config.dock.clock_seconds { 1000 - t.wMilliseconds as u32 } else { (60 - t.wSecond as u32) * 1000 - t.wMilliseconds as u32 };
+        unsafe {
+            SetTimer(Some(self.host), TIMER_CLOCK, ms.max(50) + 20, None);
+        }
+    }
+
+    pub fn reload(&mut self) {
+        let loaded = self.store.load();
+        if let Some(w) = loaded.warning {
+            paths::log(&w);
+        }
+        if loaded.config == self.config {
+            return;
+        }
+        let old = std::mem::replace(&mut self.config, loaded.config);
+        self.resolved.clear();
+        if old.general != self.config.general {
+            self.apply_system_settings();
+        }
+        self.rebuild_docks();
+        self.schedule_clock();
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.store.save(&self.config) {
+            paths::log(&format!("enregistrement impossible : {e}"));
+        }
+    }
+
+    fn dock_of(&self, hwnd: HWND) -> Option<usize> {
+        self.docks.iter().position(|d| d.content == hwnd)
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn activate_item(&mut self, di: usize, idx: usize, middle: bool) {
+        let Some(it) = self.docks[di].items.get(idx).cloned() else { return };
+        match it.kind {
+            Kind::Start => shell::open_start_menu(),
+            Kind::Settings => open_settings(&self.store),
+            Kind::Clock => {
+                // Windows 11 : Win+N (notifications + calendrier) ; Windows 10 : Win+Alt+D.
+                if self.win11 { shell::send_keys(&[0x5B, b'N' as u16]) } else { shell::send_keys(&[0x5B, 0x12, b'D' as u16]) }
+            }
+            Kind::Separator | Kind::Spacer => {}
+            Kind::App => {
+                if middle || it.windows.is_empty() {
+                    if !it.launch.is_empty() {
+                        match shell::open(&it.launch, &it.args) {
+                            Ok(()) => self.docks[di].bounce(idx),
+                            Err(e) => paths::log(&e),
+                        }
+                    }
+                    return;
+                }
+                let fg = self.foreground;
+                let pos = it.windows.iter().position(|w| w.hwnd == fg);
+                match (it.windows.len(), pos) {
+                    (1, Some(_)) => windows_list::minimize(it.windows[0].handle()),
+                    (_, Some(p)) => windows_list::activate(it.windows[(p + 1) % it.windows.len()].handle()),
+                    (_, None) => windows_list::activate(it.windows[0].handle()),
+                }
+            }
+        }
+    }
+
+    fn run_command(&mut self, di: usize, item: Option<usize>, cmd: usize) {
+        let it = item.and_then(|i| self.docks.get(di)?.items.get(i).cloned());
+        match cmd {
+            CMD_OPEN => {
+                if let Some(it) = it {
+                    if shell::open(&it.launch, &it.args).is_ok() {
+                        if let Some(i) = item {
+                            self.docks[di].bounce(i);
+                        }
+                    }
+                }
+            }
+            CMD_PIN => {
+                if let Some(it) = it {
+                    let name = std::path::Path::new(&it.launch).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let name = if it.windows.len() == 1 && name.is_empty() { it.name.clone() } else { pretty_name(&name) };
+                    self.config.pinned.push(PinnedApp::new(&name, &it.launch));
+                    self.save();
+                    self.refresh_windows();
+                }
+            }
+            CMD_UNPIN => {
+                if let Some(p) = it.and_then(|i| i.pin) {
+                    if p < self.config.pinned.len() {
+                        self.config.pinned.remove(p);
+                        self.save();
+                        self.refresh_windows();
+                    }
+                }
+            }
+            CMD_REVEAL => {
+                if let Some(it) = it {
+                    let _ = shell::reveal(&it.launch);
+                }
+            }
+            CMD_CLOSE => {
+                if let Some(it) = it {
+                    for w in &it.windows {
+                        windows_list::close(w.handle());
+                    }
+                }
+            }
+            CMD_SETTINGS => open_settings(&self.store),
+            CMD_TASKMGR => {
+                let _ = shell::open("taskmgr.exe", "");
+            }
+            CMD_RESTORE_TASKBAR => {
+                taskbar::restore();
+                self.config.general.taskbar_mode = TaskbarMode::Keep;
+                self.save();
+            }
+            CMD_QUIT => unsafe {
+                let _ = PostMessageW(Some(self.host), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            },
+            c if c >= CMD_WINDOW => {
+                if let Some(w) = it.and_then(|i| i.windows.get(c - CMD_WINDOW).cloned()) {
+                    windows_list::activate(w.handle());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_drop(&mut self, di: usize, files: Vec<String>, x: i32, y: i32) {
+        let look = self.look(&self.docks[di]);
+        let (u, v) = self.docks[di].client_to_dock(x, y);
+        let (idx, _) = self.docks[di].hit(&look, u, v);
+        let target = idx.and_then(|i| self.docks[di].items.get(i).cloned()).filter(|it| it.kind == Kind::App && !it.launch.is_empty());
+        match target {
+            // Fichiers déposés sur une application : ouverts avec elle.
+            Some(it) => {
+                if let Err(e) = shell::open_with(&it.launch, &files) {
+                    paths::log(&e);
+                }
+            }
+            // Ailleurs : les programmes et raccourcis sont épinglés, sans copie de fichier.
+            None => {
+                let mut changed = false;
+                for f in files {
+                    let lower = f.to_lowercase();
+                    if lower.ends_with(".exe") || lower.ends_with(".lnk") || lower.ends_with(".url") {
+                        let name = std::path::Path::new(&f).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        if !self.config.pinned.iter().any(|p| p.path.eq_ignore_ascii_case(&f)) {
+                            self.config.pinned.push(PinnedApp::new(&pretty_name(&name), &f));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.save();
+                    self.refresh_windows();
+                }
+            }
+        }
+    }
+
+    fn check_fullscreen(&mut self) {
+        if !self.config.dock.hide_on_fullscreen {
+            return;
+        }
+        let pid = self.own_pid;
+        for i in 0..self.docks.len() {
+            let full = fullscreen::foreground_covers(self.docks[i].monitor.rect, pid);
+            if full != self.docks[i].fullscreen {
+                self.docks[i].fullscreen = full;
+                self.docks[i].show(!full);
+                if !full {
+                    self.redraw(i);
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        for mut d in self.docks.drain(..) {
+            d.destroy();
+        }
+        taskbar::restore();
+        if let Some(mut g) = self.guardian.take() {
+            let _ = g.kill();
+        }
+    }
+}
+
+fn pretty_name(stem: &str) -> String {
+    let mut c = stem.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Ouvre l'application de paramètres si elle est installée à côté du dock ; sinon le fichier
+/// de configuration dans le Bloc-notes (les modifications sont appliquées à l'enregistrement).
+pub fn open_settings(store: &Store) {
+    if let Some(exe) = paths::sibling_exe("prisme-settings.exe") {
+        let _ = shell::open(&exe.to_string_lossy(), "");
+        return;
+    }
+    let path = store.config_path();
+    if !path.exists() {
+        let _ = store.save(&Config::default());
+    }
+    let _ = shell::open("notepad.exe", &format!("\"{}\"", path.display()));
+}
+
+// ---------------------------------------------------------------------- procédures de fenêtre
+
+fn loword(l: LPARAM) -> i32 {
+    (l.0 & 0xFFFF) as i16 as i32
+}
+fn hiword(l: LPARAM) -> i32 {
+    ((l.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => with(|app| on_mouse_move(app, hwnd, loword(lp), hiword(lp))).map(|_| After::None),
+        WM_MOUSELEAVE => with(|app| {
+            if let Some(i) = app.dock_of(hwnd) {
+                let look = app.look(&app.docks[i]);
+                let d = &mut app.docks[i];
+                d.tracking = false;
+                if d.drag.is_none() {
+                    d.hover = None;
+                    d.set_cursor(None, &look);
+                }
+            }
+            After::None
+        }),
+        WM_LBUTTONDOWN => with(|app| {
+            if let Some(i) = app.dock_of(hwnd) {
+                let look = app.look(&app.docks[i]);
+                let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
+                let (idx, _) = app.docks[i].hit(&look, u, v);
+                app.docks[i].press = idx.map(|x| (x, u));
+                unsafe { SetCapture(hwnd) };
+            }
+            After::None
+        }),
+        WM_LBUTTONUP => with(|app| {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let Some(i) = app.dock_of(hwnd) else { return After::None };
+            let look = app.look(&app.docks[i]);
+            let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
+            if let Some(drag) = app.docks[i].drag.take() {
+                let slot = app.docks[i].drop_slot(&look, u);
+                if let Some(slot) = slot {
+                    let pin = app.config.pinned.remove(drag.pin);
+                    let at = if slot > drag.pin { slot - 1 } else { slot }.min(app.config.pinned.len());
+                    app.config.pinned.insert(at, pin);
+                    app.save();
+                }
+                app.docks[i].press = None;
+                app.refresh_windows();
+                let look = app.look(&app.docks[i]);
+                app.docks[i].land(&look, drag.pin, slot, drag.u);
+                return After::None;
+            }
+            let pressed = app.docks[i].press.take();
+            let (idx, _) = app.docks[i].hit(&look, u, v);
+            if let (Some((p, _)), Some(x)) = (pressed, idx) {
+                if p == x {
+                    app.activate_item(i, x, false);
+                    app.redraw(i);
+                }
+            }
+            After::None
+        }),
+        WM_MBUTTONUP => with(|app| {
+            if let Some(i) = app.dock_of(hwnd) {
+                let look = app.look(&app.docks[i]);
+                let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
+                if let (Some(x), _) = app.docks[i].hit(&look, u, v) {
+                    app.activate_item(i, x, true);
+                }
+            }
+            After::None
+        }),
+        WM_RBUTTONUP => with(|app| {
+            let Some(i) = app.dock_of(hwnd) else { return After::None };
+            let look = app.look(&app.docks[i]);
+            let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
+            let (idx, _) = app.docks[i].hit(&look, u, v);
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            After::Menu { dock: i, item: idx, at: pt }
+        }),
+        WM_TIMER => with(|app| {
+            let Some(i) = app.dock_of(hwnd) else { return After::None };
+            let look = app.look(&app.docks[i]);
+            match wp.0 {
+                TIMER_ANIM => {
+                    app.docks[i].step(&look);
+                    app.redraw(i);
+                }
+                TIMER_HIDE => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+                    }
+                    app.docks[i].hide_now(&look);
+                }
+                _ => {}
+            }
+            After::None
+        }),
+        WM_DROPFILES => with(|app| {
+            let drop = HDROP(wp.0 as _);
+            let mut files = Vec::new();
+            unsafe {
+                let n = DragQueryFileW(drop, u32::MAX, None);
+                for k in 0..n {
+                    let mut buf = [0u16; 1024];
+                    let len = DragQueryFileW(drop, k, Some(&mut buf)) as usize;
+                    files.push(String::from_utf16_lossy(&buf[..len]));
+                }
+                let mut pt = POINT::default();
+                let _ = windows::Win32::UI::Shell::DragQueryPoint(drop, &mut pt);
+                DragFinish(drop);
+                if let Some(i) = app.dock_of(hwnd) {
+                    app.handle_drop(i, files, pt.x, pt.y);
+                }
+            }
+            After::None
+        }),
+        WM_APP_APPBAR => with(|app| {
+            // ABN_FULLSCREENAPP = 2, ABN_POSCHANGED = 1
+            match wp.0 as u32 {
+                2 => app.check_fullscreen(),
+                1 => {
+                    for d in &mut app.docks {
+                        d.refresh_area();
+                    }
+                    app.redraw_all();
+                }
+                _ => {}
+            }
+            After::None
+        }),
+        _ => None,
+    };
+    match handled {
+        Some(After::Menu { dock, item, at }) => {
+            show_menu(dock, item, at);
+            LRESULT(0)
+        }
+        Some(After::None) => LRESULT(0),
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn on_mouse_move(app: &mut App, hwnd: HWND, x: i32, y: i32) {
+    let Some(i) = app.dock_of(hwnd) else { return };
+    let look = app.look(&app.docks[i]);
+    let d = &mut app.docks[i];
+    if !d.tracking {
+        let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+        unsafe {
+            let _ = TrackMouseEvent(&mut t);
+        }
+        d.tracking = true;
+    }
+    let (u, v) = d.client_to_dock(x, y);
+    // Glisser une icône épinglée pour la déplacer.
+    if let Some((p, u_start)) = d.press {
+        if d.drag.is_none() && (u - u_start).abs() > 8.0 * d.monitor.scale() {
+            if let Some(pin) = d.items.get(p).and_then(|it| it.pin) {
+                d.drag = Some(Drag { item: p, pin, u });
+            }
+        }
+        if let Some(drag) = d.drag.as_mut() {
+            drag.u = u;
+            d.kick();
+            app.redraw(i);
+            return;
+        }
+    }
+    let (idx, inside) = d.hit(&look, u, v);
+    if inside {
+        d.hover = idx;
+        d.set_cursor(Some((u, v)), &look);
+    } else if d.cursor.is_some() {
+        d.hover = None;
+        d.set_cursor(None, &look);
+    } else if look.visibility == Visibility::AutoHide && d.is_hidden() {
+        // Souris dans la bande de réveil du bord de l'écran.
+        d.set_cursor(Some((u, v)), &look);
+    }
+    app.redraw(i);
+}
+
+fn file_key(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+fn show_menu(dock: usize, item: Option<usize>, at: POINT) {
+    // Construction du menu (état emprunté brièvement), puis boucle modale sans emprunt.
+    let built = with(|app| {
+        let d = app.docks.get_mut(dock)?;
+        d.menu_open = true;
+        let it = item.and_then(|i| d.items.get(i).cloned());
+        let host = app.host;
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            let add = |id: usize, text: &str| {
+                let t = prisme_win::util::Wide::new(text);
+                let _ = AppendMenuW(menu, MF_STRING, id, t.pcwstr());
+            };
+            let sep = || {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            };
+            if let Some(it) = it.as_ref().filter(|i| i.kind == Kind::App) {
+                for (k, w) in it.windows.iter().enumerate().take(20) {
+                    let title: String = w.title.chars().take(60).collect();
+                    add(CMD_WINDOW + k, &title);
+                }
+                if !it.windows.is_empty() {
+                    sep();
+                }
+                if !it.launch.is_empty() {
+                    add(CMD_OPEN, if it.windows.is_empty() { "Ouvrir" } else { "Nouvelle fenêtre" });
+                    if it.pin.is_some() {
+                        add(CMD_UNPIN, "Retirer du dock");
+                    } else {
+                        add(CMD_PIN, "Épingler au dock");
+                    }
+                    add(CMD_REVEAL, "Ouvrir l'emplacement du fichier");
+                }
+                if !it.windows.is_empty() {
+                    add(CMD_CLOSE, if it.windows.len() > 1 { "Fermer toutes les fenêtres" } else { "Fermer la fenêtre" });
+                }
+                sep();
+            }
+            add(CMD_SETTINGS, "Paramètres de Prisme…");
+            add(CMD_TASKMGR, "Gestionnaire des tâches");
+            if taskbar::is_modified() {
+                add(CMD_RESTORE_TASKBAR, "Restaurer la barre des tâches Windows");
+            }
+            sep();
+            add(CMD_QUIT, "Quitter Prisme");
+            Some((menu, host))
+        }
+    })
+    .flatten();
+    let Some((menu, host)) = built else { return };
+    let cmd = unsafe {
+        let _ = SetForegroundWindow(host);
+        let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, None, host, None);
+        let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        r.0 as usize
+    };
+    with(|app| {
+        if let Some(d) = app.docks.get_mut(dock) {
+            d.menu_open = false;
+        }
+        if cmd != 0 {
+            app.run_command(dock, item, cmd);
+        }
+        if let Some(i) = (dock < app.docks.len()).then_some(dock) {
+            let look = app.look(&app.docks[i]);
+            let d = &mut app.docks[i];
+            d.hover = None;
+            d.set_cursor(None, &look);
+            app.redraw(i);
+        }
+    });
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = with(|app| {
+        if msg == app.shell_msg && app.shell_msg != 0 {
+            match wp.0 as u32 {
+                // Fenêtre activée : mise à jour immédiate de l'indicateur + plein écran.
+                4 | 0x8004 => {
+                    app.foreground = lp.0;
+                    app.check_fullscreen();
+                    unsafe { SetTimer(Some(hwnd), TIMER_REFRESH, 40, None) };
+                }
+                // Création, destruction, changement de titre : liste regroupée (anti-rebond).
+                _ => unsafe {
+                    SetTimer(Some(hwnd), TIMER_REFRESH, 60, None);
+                },
+            }
+            return Some(0);
+        }
+        if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
+            // Explorer a redémarré : il faut réappliquer le mode et réenregistrer les appbars.
+            taskbar::apply(app.config.general.taskbar_mode);
+            app.rebuild_docks();
+            return Some(0);
+        }
+        match msg {
+            WM_TIMER => {
+                match wp.0 {
+                    TIMER_REFRESH => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
+                        }
+                        app.refresh_windows();
+                        taskbar::reenforce(app.config.general.taskbar_mode);
+                    }
+                    TIMER_CLOCK => {
+                        if app.config.dock.show_clock {
+                            app.redraw_all();
+                        }
+                        app.schedule_clock();
+                    }
+                    TIMER_ZOOM => {
+                        app.zoom_ticks = app.zoom_ticks.wrapping_add(1);
+                        if app.zoom_ticks % 4 == 0 {
+                            app.update_floating();
+                        }
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                            for i in 0..app.docks.len() {
+                                let look = app.look(&app.docks[i]);
+                                app.docks[i].edge_poll(&look, pt.x, pt.y);
+                            }
+                        }
+                    }
+                    TIMER_RELOAD => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_RELOAD);
+                        }
+                        app.reload();
+                    }
+                    TIMER_DISPLAY => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_DISPLAY);
+                        }
+                        app.rebuild_docks();
+                    }
+                    _ => {}
+                }
+                Some(0)
+            }
+            WM_APP_RELOAD => {
+                unsafe { SetTimer(Some(hwnd), TIMER_RELOAD, 30, None) };
+                Some(0)
+            }
+            WM_APP_TASKBAR_RESTORED => {
+                app.config.general.taskbar_mode = TaskbarMode::Keep;
+                app.save();
+                Some(0)
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 400, None) };
+                Some(0)
+            }
+            WM_SETTINGCHANGE => {
+                // Zone de travail modifiée (barre Windows déplacée, autre appbar…).
+                for d in &mut app.docks {
+                    d.refresh_area();
+                }
+                app.redraw_all();
+                Some(0)
+            }
+            WM_POWERBROADCAST => {
+                let b = process::on_battery();
+                if b != app.on_battery {
+                    app.on_battery = b;
+                    if app.config.performance.auto_quality {
+                        app.rebuild_docks();
+                    }
+                }
+                Some(1)
+            }
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    app.shutdown();
+                }
+                Some(0)
+            }
+            WM_APP_QUIT => {
+                app.shutdown();
+                unsafe { PostQuitMessage(0) };
+                Some(0)
+            }
+            _ => None,
+        }
+    })
+    .flatten();
+    match r {
+        Some(v) => LRESULT(v),
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Demande un rechargement de la configuration (appelé par la surveillance du fichier).
+pub fn request_reload() {
+    with(|app| unsafe {
+        SetTimer(Some(app.host), TIMER_RELOAD, 150, None);
+    });
+}
+
+/// Arrêt propre (sortie de la boucle de messages).
+pub fn shutdown() {
+    with(|app| app.shutdown());
+}

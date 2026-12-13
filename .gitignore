@@ -1,0 +1,8 @@
+target/
+# Exécutables : publiés dans les Releases GitHub, pas dans le dépôt.
+*.exe
+/SHA256SUMS.txt
+/dist/
+# Copies des documents de docs/ livrées dans le zip.
+/INSTALLATION.md
+/RECUPERATION.md

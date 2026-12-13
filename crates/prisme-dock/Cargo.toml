@@ -1,0 +1,19 @@
+[package]
+name = "prisme-dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dock Prisme : barre des tâches alternative en verre liquide."
+
+[[bin]]
+name = "prisme-dock"
+path = "src/main.rs"
+
+[dependencies]
+prisme-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+prisme-win.workspace = true
+prisme-render.workspace = true
+windows.workspace = true
+windows-numerics = "0.3.1"

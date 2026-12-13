@@ -1,0 +1,12 @@
+[package]
+name = "prisme-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Intégration Windows : barre des tâches, fenêtres, écrans, icônes, démarrage. Aucune injection de code."
+
+[dependencies]
+prisme-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

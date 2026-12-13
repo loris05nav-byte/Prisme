@@ -1,0 +1,10 @@
+[package]
+name = "prisme-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Modèle de configuration, thèmes, stockage et logique pure (sans dépendance Windows)."
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
