@@ -174,6 +174,11 @@ pub fn maximize_if_resizable(hwnd: HWND) {
     }
 }
 
+/// Le bureau Windows (fond d'écran et icônes) : Progman ou WorkerW.
+pub fn is_desktop(hwnd: HWND) -> bool {
+    !hwnd.is_invalid() && matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
+}
+
 pub fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd).as_bool() }
 }

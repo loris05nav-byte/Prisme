@@ -211,6 +211,11 @@ impl Dock {
     /// Démarre la transition vers la barre flottante (`true`) ou collée au bord.
     /// `autohide` : la barre flottante se cache ensuite sous le bord (réveil à la souris).
     pub fn set_floating(&mut self, on: bool, autohide: bool) {
+        // Plus de masquage (mode changé, ou barre redevenue plate) : la barre doit être visible.
+        if !(on && autohide) && self.reveal.target < 1.0 && !self.fullscreen {
+            self.reveal.set(1.0);
+            self.kick();
+        }
         let target = if on { 1.0 } else { 0.0 };
         if self.float.target != target {
             self.float.set(target);

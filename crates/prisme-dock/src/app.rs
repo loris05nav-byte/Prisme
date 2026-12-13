@@ -293,13 +293,16 @@ impl App {
         let d = &self.config.dock;
         let when = d.float_when;
         let autohide = d.float_autohide && !d.reserve_space && when == FloatWhen::AppOpen;
+        // Bureau au premier plan (Win + D cache les fenêtres sans les réduire) : on fait comme
+        // si aucune application n'était ouverte.
+        let desktop = windows_list::is_desktop(windows_list::foreground());
         for dock in &mut self.docks {
             let mon = dock.monitor.hmonitor();
             let mut here = self.windows.iter().filter(|w| windows_list::on_monitor(w.handle(), mon) && !windows_list::is_minimized(w.handle()));
             let float = match when {
                 FloatWhen::Never => false,
-                FloatWhen::AppOpen => here.next().is_some(),
-                FloatWhen::NotMaximized => !here.any(|w| windows_list::is_maximized(w.handle())),
+                FloatWhen::AppOpen => !desktop && here.next().is_some(),
+                FloatWhen::NotMaximized => desktop || !here.any(|w| windows_list::is_maximized(w.handle())),
             };
             dock.set_floating(float, autohide);
         }
