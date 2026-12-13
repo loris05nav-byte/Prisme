@@ -64,6 +64,10 @@ Thèmes intégrés : Nuit prismatique (défaut), Givre (clair), Aurore, Graphite
 | `float_width` | 0 – 1 | Largeur de la barre flottante (0 = juste les icônes, 1 = pleine largeur). |
 | `float_margin` / `float_radius` / `float_opacity` | 0 – 60 / 0 – 40 / 0 – 1 | Écart au bord, arrondi et opacité en mode flottant. |
 | `maximize_apps` | booléen | Chaque nouvelle fenêtre d'application s'ouvre agrandie. |
+| `media_player` | booléen | Lecteur de musique dans la barre quand une appli joue un média : pochette, logo de l'appli, ⏮ ⏯ ⏭ et répétition. |
+| `media_title` / `media_source` | booléens | Titre, artiste et progression ; petit logo de l'appli sous la pochette. |
+| `media_width` | 60 – 320 | Largeur de la zone titre/artiste (px). |
+| `media_tint` | 0 – 1 | La transparence de la barre prend la couleur dominante de la pochette (0 = désactivé). |
 | `import_windows_pins` | booléen | Ajoute au dock les applications épinglées à la barre Windows (une fois chacune). |
 | `show_start_button`, `show_running`, `show_clock`, `show_settings_button`, `clock_seconds` | booléens | Éléments affichés. |
 

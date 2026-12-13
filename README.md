@@ -46,6 +46,9 @@ Avec les réglages installés par la commande :
 - **Réorganiser les icônes** : glissez-déposez-les. Un faisceau lumineux montre où l'icône va se
   poser, puis les icônes glissent vers leur nouvelle place.
 - Au survol, les icônes grossissent un peu, sans sortir de la barre.
+- **Lecteur de musique** dans la barre dès qu'une application joue un média (Spotify,
+  navigateur…) : pochette et logo de l'application, précédent / lecture-pause / suivant,
+  répétition du morceau, titre et progression. La barre prend la couleur de la pochette.
 
 Tout se règle dans **Paramètres de Prisme** (bouton ⚙ du dock, clic droit sur le dock, ou menu
 Démarrer), page **Barre des tâches** : pleine largeur, alignement des icônes, mode flottant (jamais,

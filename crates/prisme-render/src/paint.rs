@@ -94,6 +94,19 @@ impl<'a> Painter<'a> {
         unsafe { self.rt().FillRoundedRectangle(&rr(r, radius), self.solid(c)) }
     }
 
+    /// Rectangle arrondi rempli avec un pinceau quelconque (dégradé…).
+    pub fn fill_rr_with(&self, r: RectF, radius: f32, brush: &ID2D1Brush) {
+        unsafe { self.rt().FillRoundedRectangle(&rr(r, radius), brush) }
+    }
+
+    /// Halo lumineux circulaire (dégradé radial de `c` vers transparent).
+    pub fn glow(&self, cx: f32, cy: f32, radius: f32, c: Rgba) -> Result<()> {
+        let b = self.radial(cx, cy, radius, radius, &[(0.0, c), (0.6, c.with_alpha(c.a * 0.3)), (1.0, c.with_alpha(0.0))])?;
+        let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: radius, radiusY: radius };
+        unsafe { self.rt().FillEllipse(&e, &b) };
+        Ok(())
+    }
+
     pub fn stroke_rr(&self, r: RectF, radius: f32, c: Rgba, width: f32) {
         unsafe { self.rt().DrawRoundedRectangle(&rr(r, radius), self.solid(c), width, None) }
     }
@@ -290,6 +303,18 @@ pub fn text_format(gpu: &Gpu, family: &str, size: f32, weight: DWRITE_FONT_WEIGH
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         Ok(f)
     }
+}
+
+/// Format aligné à gauche, centré verticalement, tronqué par « … ».
+pub fn text_format_leading(gpu: &Gpu, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+    let f = text_format(gpu, family, size, weight)?;
+    unsafe {
+        f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let sign = gpu.dwrite.CreateEllipsisTrimmingSign(&f)?;
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        f.SetTrimming(&trim, &sign)?;
+    }
+    Ok(f)
 }
 
 impl Painter<'_> {

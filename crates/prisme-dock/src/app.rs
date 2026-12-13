@@ -3,10 +3,11 @@
 //! Tout se passe sur un seul thread d'interface, piloté par les événements Windows :
 //! aucune boucle de sondage, aucun thread qui tourne à vide.
 
-use crate::dock::{Dock, Drag, Look, TIMER_ANIM, TIMER_HIDE};
+use crate::dock::{Dock, Drag, Look, MediaPart, TIMER_ANIM, TIMER_HIDE};
 use crate::items::{self, Kind};
 use prisme_core::{Config, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
 use prisme_render::{Gpu, IconCache};
+use prisme_win::media::{Command as MediaCmd, Media};
 use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, windows_list};
 use std::{
     cell::RefCell,
@@ -29,6 +30,8 @@ pub const WM_APP_RELOAD: u32 = WM_APP + 1;
 pub const WM_APP_APPBAR: u32 = WM_APP + 2;
 pub const WM_APP_TASKBAR_RESTORED: u32 = WM_APP + 3;
 pub const WM_APP_QUIT: u32 = WM_APP + 4;
+/// Le média en cours a changé (thread du lecteur de musique).
+pub const WM_APP_MEDIA: u32 = WM_APP + 5;
 
 const TIMER_REFRESH: usize = 10;
 const TIMER_CLOCK: usize = 11;
@@ -68,6 +71,9 @@ pub struct App {
     seen_windows: Option<HashSet<isize>>,
     zoom_ticks: u32,
     guardian: Option<std::process::Child>,
+    media: Media,
+    /// Icône de l'appli qui joue un média (`None` : rien ne joue, pas de lecteur).
+    media_icon: Option<String>,
 }
 
 thread_local! {
@@ -139,6 +145,8 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
         seen_windows: None,
         zoom_ticks: 0,
         guardian: None,
+        media: Media::start(host, WM_APP_MEDIA),
+        media_icon: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with(|app| {
@@ -249,12 +257,15 @@ impl App {
         self.foreground = fg;
         let config = self.config.clone();
         let windows = self.windows.clone();
+        let media_icon = self.media_icon.clone();
+        let media_now = self.media.get();
         let mut resolve = |p: &str| self.resolve(p);
-        let items = items::build(&config, &windows, &mut resolve);
+        let items = items::build(&config, &windows, media_icon.as_deref(), &mut resolve);
         let mut changed = fg_changed;
         self.maximize_new_windows();
         self.update_floating();
         for d in &mut self.docks {
+            d.media = media_now.clone();
             if d.items != items {
                 d.items = items.clone();
                 changed = true;
@@ -435,9 +446,56 @@ impl App {
 
     // ------------------------------------------------------------------ actions
 
-    fn activate_item(&mut self, di: usize, idx: usize, middle: bool) {
+    /// Le média en cours a changé : nouveau lecteur, nouvelle appli ou simple mise à jour.
+    fn on_media(&mut self) {
+        let info = self.media.get();
+        let icon = info.as_ref().map(|m| match self.source_window(&m.source) {
+            Some(w) => w.exe.clone(),
+            None => format!("shell:AppsFolder\\{}", m.source),
+        });
+        if icon != self.media_icon {
+            self.media_icon = icon;
+            self.refresh_windows();
+            self.redraw_all();
+            return;
+        }
+        for i in 0..self.docks.len() {
+            self.docks[i].media = info.clone();
+            if self.config.dock.media_tint > 0.0 || self.docks[i].items.iter().any(|it| it.kind == Kind::Media) {
+                self.redraw(i);
+            }
+        }
+    }
+
+    /// Fenêtre de l'appli source d'un média : « Spotify.exe » ou « Chrome » désignent l'exécutable.
+    fn source_window(&self, source: &str) -> Option<&windows_list::WindowInfo> {
+        let s = source.to_lowercase();
+        let stem = s.trim_end_matches(".exe");
+        self.windows.iter().find(|w| {
+            let f = w.exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+            !f.is_empty() && (f == s || f.trim_end_matches(".exe") == stem)
+        })
+    }
+
+    fn activate_item(&mut self, di: usize, idx: usize, middle: bool, u: f32) {
         let Some(it) = self.docks[di].items.get(idx).cloned() else { return };
         match it.kind {
+            Kind::Media => {
+                let look = self.look(&self.docks[di]);
+                match self.docks[di].media_part(&look, idx, u) {
+                    Some(MediaPart::Prev) => self.media.send(MediaCmd::Previous),
+                    Some(MediaPart::Next) => self.media.send(MediaCmd::Next),
+                    Some(MediaPart::Cover) => self.media.send(MediaCmd::TogglePlay),
+                    Some(MediaPart::Repeat) => self.media.send(MediaCmd::ToggleRepeat),
+                    Some(MediaPart::Title) => {
+                        let w = self.docks[di].media.as_ref().and_then(|m| self.source_window(&m.source)).map(|w| w.handle());
+                        if let Some(h) = w {
+                            windows_list::activate(h);
+                        }
+                    }
+                    None => {}
+                }
+            }
             Kind::Start => shell::open_start_menu(),
             Kind::Settings => open_settings(&self.store),
             Kind::Clock => {
@@ -681,7 +739,7 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let (idx, _) = app.docks[i].hit(&look, u, v);
             if let (Some((p, _)), Some(x)) = (pressed, idx) {
                 if p == x {
-                    app.activate_item(i, x, false);
+                    app.activate_item(i, x, false, u);
                     app.redraw(i);
                 }
             }
@@ -692,7 +750,7 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let look = app.look(&app.docks[i]);
                 let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
                 if let (Some(x), _) = app.docks[i].hit(&look, u, v) {
-                    app.activate_item(i, x, true);
+                    app.activate_item(i, x, true, u);
                 }
             }
             After::None
@@ -959,6 +1017,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_APP_RELOAD => {
                 unsafe { SetTimer(Some(hwnd), TIMER_RELOAD, 30, None) };
+                Some(0)
+            }
+            WM_APP_MEDIA => {
+                app.on_media();
                 Some(0)
             }
             WM_APP_TASKBAR_RESTORED => {

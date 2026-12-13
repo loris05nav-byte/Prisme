@@ -13,6 +13,8 @@ pub enum Kind {
     Spacer,
     Clock,
     Settings,
+    /// Lecteur de musique (média en cours de Windows).
+    Media,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,8 +68,9 @@ fn file_name(p: &str) -> String {
 }
 
 /// Construit la liste des éléments. `resolve` développe un chemin épinglé en exécutable réel
-/// (variables d'environnement, cible des raccourcis .lnk).
-pub fn build(config: &Config, windows: &[WindowInfo], resolve: &mut dyn FnMut(&str) -> String) -> Vec<Item> {
+/// (variables d'environnement, cible des raccourcis .lnk). `media` : icône de l'appli qui joue
+/// un média, s'il y en a un.
+pub fn build(config: &Config, windows: &[WindowInfo], media: Option<&str>, resolve: &mut dyn FnMut(&str) -> String) -> Vec<Item> {
     let d = &config.dock;
     let mut out = Vec::new();
     if d.show_start_button {
@@ -145,6 +148,13 @@ pub fn build(config: &Config, windows: &[WindowInfo], resolve: &mut dyn FnMut(&s
         if d.align != Align::Right {
             out.push(Item::button(Kind::Spacer, ""));
         }
+    }
+    // shortcut: pas de lecteur sur un bord vertical (trop étroit pour les boutons), à revoir
+    // si quelqu'un place la barre à gauche ou à droite.
+    if let Some(icon) = media.filter(|_| d.media_player && !d.edge.is_vertical()) {
+        let mut it = Item::button(Kind::Media, "Lecteur");
+        it.icon = IconSrc::Path(icon.to_string());
+        out.push(it);
     }
     if d.show_clock || d.show_settings_button {
         out.push(Item::button(Kind::Separator, ""));

@@ -14,6 +14,7 @@ pub mod appbar;
 pub mod autostart;
 pub mod fullscreen;
 pub mod icons;
+pub mod media;
 pub mod monitors;
 pub mod paths;
 pub mod process;

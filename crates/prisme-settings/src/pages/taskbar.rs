@@ -56,6 +56,17 @@ pub fn show(s: &mut Settings, ui: &mut Ui) {
         row(ui, "Bouton Paramètres", "", |ui| toggle(ui, &mut d.show_settings_button));
     });
     ui.add_space(12.0);
+    card(ui, "Lecteur de musique", |ui| {
+        row(ui, "Lecteur dans la barre", "Apparaît quand une appli joue de la musique ou une vidéo (Spotify, navigateur…). Pas sur un bord gauche ou droit.", |ui| toggle(ui, &mut d.media_player));
+        row(ui, "Couleur de la pochette", "La transparence de la barre prend la couleur de la musique en cours. 0 = désactivé.", |ui| slider(ui, &mut d.media_tint, 0.0..=1.0, "", 2));
+        ui.add_enabled_ui(d.media_player, |ui| {
+            row(ui, "Titre et artiste", "À côté de la pochette, avec la barre de progression.", |ui| toggle(ui, &mut d.media_title));
+            ui.add_enabled_ui(d.media_title, |ui| row(ui, "Largeur du titre", "", |ui| slider(ui, &mut d.media_width, 60.0..=320.0, " px", 0)));
+            row(ui, "Logo de l'application", "En petit sous la pochette.", |ui| toggle(ui, &mut d.media_source));
+            note(ui, "Clic sur la pochette : lecture/pause · ⏮ ⏭ : morceau précédent/suivant · ⟲ : répéter le morceau en boucle · clic sur le titre : ouvre l'appli. La couleur suit la couleur d'accent (page Apparence).");
+        });
+    });
+    ui.add_space(12.0);
     card(ui, "Barre des tâches Windows", |ui| {
         row(ui, "Traitement", "Par sécurité, « Garder » est le réglage par défaut.", |ui| {
             segmented(ui, &mut s.draft.general.taskbar_mode, &[(TaskbarMode::Keep, "Garder"), (TaskbarMode::AutoHide, "Masquage auto"), (TaskbarMode::Hide, "Masquer")])

@@ -222,6 +222,16 @@ pub struct DockSettings {
     pub import_windows_pins: bool,
     /// Agrandit automatiquement chaque nouvelle fenêtre d'application.
     pub maximize_apps: bool,
+    /// Lecteur de musique dans la barre (média en cours de Windows).
+    pub media_player: bool,
+    /// Titre et artiste à côté de la pochette.
+    pub media_title: bool,
+    /// Petit logo de l'application source sous la pochette.
+    pub media_source: bool,
+    /// Largeur de la zone titre/artiste (px).
+    pub media_width: f32,
+    /// Intensité de la couleur de la pochette dans le verre de la barre (0 = désactivé).
+    pub media_tint: f32,
     /// Taille des icônes en pixels logiques.
     pub icon_size: f32,
     /// Agrandissement au survol (1 = désactivé, 2 = double).
@@ -257,6 +267,11 @@ impl Default for DockSettings {
             float_autohide: true,
             import_windows_pins: true,
             maximize_apps: false,
+            media_player: true,
+            media_title: true,
+            media_source: true,
+            media_width: 150.0,
+            media_tint: 0.6,
             icon_size: 44.0,
             magnification: 1.5,
             spacing: 8.0,
@@ -362,6 +377,8 @@ impl Config {
         d.float_radius = clampf(d.float_radius, 0.0, 40.0, 18.0);
         d.float_opacity = clampf(d.float_opacity, 0.0, 1.0, 0.3);
         d.float_width = clampf(d.float_width, 0.0, 1.0, 0.0);
+        d.media_width = clampf(d.media_width, 60.0, 320.0, 150.0);
+        d.media_tint = clampf(d.media_tint, 0.0, 1.0, 0.6);
         d.padding = clampf(d.padding, 0.0, 40.0, 8.0);
         d.margin = clampf(d.margin, 0.0, 200.0, 8.0);
         self.performance.max_fps = self.performance.max_fps.clamp(15, 240);

@@ -8,8 +8,8 @@
 use crate::geom::Frame;
 use crate::items::{IconSrc, Item, Kind};
 use prisme_core::{Config, Edge, Effective, Rgba, Visibility, anim::Smooth, layout};
-use prisme_render::{GlassStyle, Gpu, IconCache, Painter, RectF, Surface, text_format};
-use prisme_win::{accent, accent::Backdrop, icons, monitors::Monitor, windows_list};
+use prisme_render::{GlassStyle, Gpu, IconCache, Painter, RectF, Surface, text_format, text_format_leading};
+use prisme_win::{accent, accent::Backdrop, icons, media::MediaInfo, monitors::Monitor, windows_list};
 use std::time::Instant;
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -27,6 +27,19 @@ pub struct Fonts {
     pub date: IDWriteTextFormat,
     pub glyph: IDWriteTextFormat,
     pub initial: IDWriteTextFormat,
+    pub media_title: IDWriteTextFormat,
+    pub media_artist: IDWriteTextFormat,
+    pub media_glyph: IDWriteTextFormat,
+}
+
+/// Zones cliquables du lecteur de musique.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPart {
+    Prev,
+    Cover,
+    Next,
+    Title,
+    Repeat,
 }
 
 pub struct Drag {
@@ -75,6 +88,10 @@ pub struct Dock {
     pub reserved: i32,
     backdrop_ok: bool,
     pub menu_open: bool,
+    /// Média en cours (lecteur de musique), fourni par l'application.
+    pub media: Option<MediaInfo>,
+    /// Couleur de la pochette dans le verre : rouge, vert, bleu, intensité (fondu entre morceaux).
+    tint: [Smooth; 4],
 }
 
 /// Paramètres visuels communs, dérivés de la configuration.
@@ -100,6 +117,10 @@ pub struct Look {
     pub float_width: f32,
     pub float_autohide: bool,
     pub float_when: prisme_core::FloatWhen,
+    pub media_title: bool,
+    pub media_source: bool,
+    pub media_width: f32,
+    pub media_tint: f32,
     /// Part de la pleine largeur occupée par la barre (1 = d'un bord à l'autre, 0 = juste le contenu).
     pub fill: f32,
 }
@@ -141,6 +162,10 @@ impl Look {
             // Le masquage n'a de sens que si la barre flotte au-dessus des applications ouvertes.
             float_autohide: c.dock.float_autohide && !c.dock.reserve_space && c.dock.float_when == prisme_core::FloatWhen::AppOpen,
             float_when: c.dock.float_when,
+            media_title: c.dock.media_title,
+            media_source: c.dock.media_source,
+            media_width: c.dock.media_width,
+            media_tint: c.dock.media_tint,
             fill: 1.0,
         }
     }
@@ -185,6 +210,8 @@ impl Dock {
             reserved: 0,
             backdrop_ok: false,
             menu_open: false,
+            media: None,
+            tint: [Smooth::new(0.0, 5.0); 4],
         }
     }
 
@@ -267,9 +294,40 @@ impl Dock {
                 Kind::Separator => layout::Slot::Separator,
                 Kind::Spacer => layout::Slot::Flex,
                 Kind::Clock => layout::Slot::Fixed(clock_len),
+                Kind::Media => layout::Slot::Fixed(self.media_parts(look).1),
                 _ => layout::Slot::Icon,
             })
             .collect()
+    }
+
+    /// Découpage du lecteur le long de la barre : (zone, début, fin) depuis le début de son
+    /// emplacement, et longueur totale. ⏮ [pochette] ⏭ titre ⟲.
+    fn media_parts(&self, look: &Look) -> (Vec<(MediaPart, f32, f32)>, f32) {
+        let s = self.scale;
+        let icon = self.eff.icon_size * s;
+        let (bw, cover, gap) = (icon * 0.62, icon * 0.86, 6.0 * s);
+        let mut parts = Vec::with_capacity(5);
+        let mut u = gap;
+        let mut put = |part: MediaPart, len: f32, after: f32, u: &mut f32| {
+            parts.push((part, *u, *u + len));
+            *u += len + after;
+        };
+        put(MediaPart::Prev, bw, gap * 0.5, &mut u);
+        put(MediaPart::Cover, cover, gap * 0.5, &mut u);
+        put(MediaPart::Next, bw, gap, &mut u);
+        if look.media_title {
+            put(MediaPart::Title, look.media_width * s, gap * 0.5, &mut u);
+        }
+        put(MediaPart::Repeat, bw, gap, &mut u);
+        (parts, u)
+    }
+
+    /// Zone du lecteur sous la position `u` (repère dock), pour l'élément `idx`.
+    pub fn media_part(&self, look: &Look, idx: usize, u: f32) -> Option<MediaPart> {
+        let l = self.layout(look);
+        let start = self.items_origin(look, l.length) + l.items.get(idx)?.start;
+        let (parts, _) = self.media_parts(look);
+        parts.into_iter().find(|&(_, a, b)| u - start >= a - 3.0 && u - start <= b + 3.0).map(|(p, _, _)| p)
     }
 
     fn center(&self) -> f32 {
@@ -414,6 +472,9 @@ impl Dock {
             date: text_format(gpu, ui, 10.5 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             glyph: text_format(gpu, glyphs, icon * 0.42, DWRITE_FONT_WEIGHT_NORMAL)?,
             initial: text_format(gpu, display, icon * 0.45, DWRITE_FONT_WEIGHT_BOLD)?,
+            media_title: text_format_leading(gpu, display, 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            media_artist: text_format_leading(gpu, ui, 10.5 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            media_glyph: text_format(gpu, glyphs, icon * 0.32, DWRITE_FONT_WEIGHT_NORMAL)?,
         });
         Ok(())
     }
@@ -517,6 +578,9 @@ impl Dock {
         }
         busy |= self.reveal.step(dt, speed);
         busy |= self.float.step(dt, speed);
+        for t in &mut self.tint {
+            busy |= t.step(dt, speed);
+        }
         for b in &mut self.bounces {
             b.1 += dt * look.speed;
         }
@@ -719,6 +783,27 @@ impl Dock {
             return Ok(());
         }
         self.ensure_fonts(gpu, look)?;
+        // La pochette colore le verre : accent et teinte glissent vers sa couleur dominante.
+        let goal = self.media.as_ref().and_then(|m| m.color);
+        if let Some(c) = goal {
+            let fresh = self.tint[3].value < 0.01;
+            for (t, v) in self.tint.iter_mut().zip([c.r, c.g, c.b]) {
+                if fresh { t.jump(v) } else { t.set(v) }
+            }
+        }
+        self.tint[3].set(if goal.is_some() { look.media_tint } else { 0.0 });
+        if self.tint.iter().any(|t| !t.settled()) {
+            self.kick();
+        }
+        let mut tinted = look.clone();
+        let k = self.tint[3].value;
+        if k > 0.0 {
+            let c = self.tint_color();
+            tinted.glass.accent = tinted.glass.accent.lerp(c.with_alpha(tinted.glass.accent.a), (k * 1.6).min(1.0));
+            let deep = if tinted.light { c.lerp(Rgba::new(1.0, 1.0, 1.0, 1.0), 0.6) } else { Rgba::new(c.r * 0.35, c.g * 0.35, c.b * 0.35, 1.0) };
+            tinted.glass.tint = tinted.glass.tint.lerp(deep.with_alpha(tinted.glass.tint.a), k);
+        }
+        let look = &tinted;
         let s = self.scale;
         let l = self.layout(look);
         let slots = self.slots(look);
@@ -822,6 +907,20 @@ impl Dock {
         style.fill_exact = floating;
         style.border *= s;
         p.glass(bar, radius, &style)?;
+        // Reflet de la pochette à travers la transparence : voile sur toute la barre, plus
+        // intense autour du lecteur. Peint par Prisme : le flou de Windows garde sa teinte fixe.
+        let k = self.tint[3].value;
+        if k > 0.005 {
+            let c = self.tint_color();
+            p.fill_rr(bar, radius, c.with_alpha(0.34 * k));
+            if let Some((_, pl)) = self.items.iter().zip(&l.items).find(|(it, _)| it.kind == Kind::Media) {
+                let uc = bu0 + pl.start + pl.len / 2.0;
+                let (cx, cy) = to_client(uc, bar_v0, uc, bar_v0 + l.thickness).center();
+                p.push_clip_rr(bar, radius)?;
+                p.glow(cx, cy, pl.len * 1.4, c.with_alpha(0.55 * k))?;
+                p.pop_clip();
+            }
+        }
 
         // 3. Éléments.
         let fonts = self.fonts.as_ref().unwrap();
@@ -854,6 +953,13 @@ impl Dock {
                     if hovered {
                         label = Some((it.name.clone(), uc, bar_v0 + l.thickness - pad));
                     }
+                }
+                Kind::Media => {
+                    let start = bu0 + pl.start + self.shift(i);
+                    let part = self.cursor.filter(|_| hovered).and_then(|(u, _)| {
+                        self.media_parts(look).0.into_iter().find(|&(_, a, b)| u - start >= a - 3.0 && u - start <= b + 3.0).map(|(p, _, _)| p)
+                    });
+                    self.paint_media(&p, gpu, cache, look, fonts, start, pl.len, bar_v0, l.thickness, part, to_client)?;
                 }
                 Kind::Start | Kind::Settings | Kind::App => {
                     let size = icon_base * pl.scale;
@@ -964,6 +1070,152 @@ impl Dock {
                 p.shadow(r, th / 2.0, self.eff.shadow * 0.6, 6.0 * s, (steps / 2).max(if steps > 0 { 3 } else { 0 }));
                 p.glass(r, th / 2.0, &ls)?;
                 p.text(&text, &fonts.label, r, look.text.with_alpha(opacity));
+            }
+        }
+        Ok(())
+    }
+
+    fn tint_color(&self) -> Rgba {
+        Rgba::new(self.tint[0].value, self.tint[1].value, self.tint[2].value, 1.0)
+    }
+
+    /// Lecteur de musique, thème futuriste : capsule de verre teintée de la couleur d'accent,
+    /// pochette cerclée de néon (halo quand ça joue) avec le logo de l'appli source dessous,
+    /// boutons lumineux au survol, barre de progression en faisceau avec tête brillante.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_media(
+        &self,
+        p: &Painter,
+        gpu: &Gpu,
+        cache: &mut IconCache,
+        look: &Look,
+        fonts: &Fonts,
+        start: f32,
+        len: f32,
+        bar_v0: f32,
+        thickness: f32,
+        hover: Option<MediaPart>,
+        to_client: &dyn Fn(f32, f32, f32, f32) -> RectF,
+    ) -> Result<()> {
+        let Some(m) = self.media.as_ref() else { return Ok(()) };
+        let s = self.scale;
+        let accent = look.glass.accent;
+        let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let (parts, _) = self.media_parts(look);
+        let span = |part: MediaPart| parts.iter().find(|x| x.0 == part).map(|&(_, a, b)| (start + a, start + b));
+        let mid = bar_v0 + thickness / 2.0;
+
+        // Capsule.
+        let inset = (thickness * 0.14).max(4.0 * s);
+        let cap = to_client(start + 2.0 * s, bar_v0 + inset, start + len - 2.0 * s, bar_v0 + thickness - inset);
+        let rad = cap.h.min(cap.w) / 2.0;
+        let fill = p.linear(cap.x, cap.y, cap.x + cap.w, cap.y, &[(0.0, accent.with_alpha(0.22)), (0.5, accent.with_alpha(0.07)), (1.0, accent.with_alpha(0.16))])?;
+        p.fill_rr_with(cap, rad, &fill.cast()?);
+        p.stroke_rr(cap, rad, accent.with_alpha(if hover.is_some() { 0.75 } else { 0.45 }), 1.0 * s);
+        // Reflet fin en haut de la capsule.
+        p.line(cap.x + rad, cap.y + 1.0 * s, cap.x + cap.w - rad, cap.y + 1.0 * s, white.with_alpha(0.16), 1.0 * s);
+
+        // Boutons ⏮ ⏭ ⟲.
+        let button = |part: MediaPart, glyph: &str, enabled: bool, lit: bool| -> Result<()> {
+            let Some((a, b)) = span(part) else { return Ok(()) };
+            let r = to_client(a, mid - (b - a) / 2.0, b, mid + (b - a) / 2.0);
+            let (cx, cy) = r.center();
+            let hot = hover == Some(part) && enabled;
+            if lit || hot {
+                p.glow(cx, cy, r.w * 0.62, accent.with_alpha(if hot { 0.55 } else { 0.35 }))?;
+            }
+            let c = if !enabled {
+                look.text.with_alpha(0.3)
+            } else if lit || hot {
+                if hot { white } else { accent }
+            } else {
+                look.text.with_alpha(0.85)
+            };
+            p.text(glyph, &fonts.media_glyph, r, c);
+            Ok(())
+        };
+        button(MediaPart::Prev, "\u{E892}", m.can_prev, false)?;
+        button(MediaPart::Next, "\u{E893}", m.can_next, false)?;
+        button(MediaPart::Repeat, if m.repeat { "\u{E8ED}" } else { "\u{E8EE}" }, true, m.repeat)?;
+        if m.repeat {
+            if let Some((a, b)) = span(MediaPart::Repeat) {
+                let (cx, cy) = to_client(a, mid, b, mid).center();
+                p.fill_ellipse(cx, cy + (b - a) * 0.42, 1.6 * s, 1.6 * s, accent);
+            }
+        }
+
+        // Pochette : image (ou logo de l'appli), anneau néon, lecture/pause au milieu.
+        if let Some((a, b)) = span(MediaPart::Cover) {
+            let size = (b - a).min(thickness - 2.0 * inset - 4.0 * s);
+            let uc = (a + b) / 2.0;
+            let r = to_client(uc - size / 2.0, mid - size / 2.0, uc + size / 2.0, mid + size / 2.0);
+            let (cx, cy) = r.center();
+            let corner = size * 0.26;
+            if m.playing {
+                p.glow(cx, cy, size * 0.95, accent.with_alpha(0.45))?;
+            }
+            let key = format!("media-cover:{}", m.cover_id);
+            let cover = match (cache.get(&key), m.cover.as_ref()) {
+                (Some(b), _) => Some(b),
+                (None, Some(img)) => gpu.bitmap(img.width, img.height, &img.pixels).ok().inspect(|b| cache.insert(key, b.clone())),
+                _ => None,
+            };
+            let app_icon = self.items.iter().find(|it| it.kind == Kind::Media).and_then(|it| it.icon_key()).and_then(|k| cache.get(&format!("{k}@{}", self.icon_px())));
+            p.push_clip_rr(r, corner)?;
+            match (&cover, &app_icon) {
+                (Some(bmp), _) => p.bitmap(bmp, r, 1.0),
+                (None, icon) => {
+                    let bg = p.linear(r.x, r.y, r.x + r.w, r.y + r.h, &[(0.0, accent.with_alpha(0.65)), (1.0, Rgba::new(0.05, 0.05, 0.12, 0.9))])?;
+                    p.fill_rr_with(r, corner, &bg.cast()?);
+                    match icon {
+                        Some(ic) => p.bitmap(ic, r.inflate(-size * 0.2), 1.0),
+                        None => p.text("\u{E8D6}", &fonts.media_glyph, r, white),
+                    }
+                }
+            }
+            let hot = hover == Some(MediaPart::Cover);
+            if hot || !m.playing {
+                p.fill_rr(r, corner, Rgba::new(0.0, 0.0, 0.0, if hot { 0.5 } else { 0.38 }));
+                p.text(if m.playing { "\u{E769}" } else { "\u{E768}" }, &fonts.media_glyph, r, white);
+            }
+            p.pop_clip();
+            p.stroke_rr(r, corner, accent.with_alpha(if m.playing || hot { 0.95 } else { 0.5 }), 1.5 * s);
+
+            // Logo de l'appli source, en tout petit sous la pochette.
+            if look.media_source && cover.is_some() {
+                if let Some(ic) = app_icon.as_ref() {
+                    let bs = size * 0.36;
+                    let (bx, by) = (cx, r.y + r.h + bs * 0.12);
+                    p.fill_ellipse(bx, by, bs * 0.66, bs * 0.66, accent.with_alpha(0.9));
+                    p.fill_ellipse(bx, by, bs * 0.58, bs * 0.58, Rgba::new(0.04, 0.04, 0.09, 0.95));
+                    p.bitmap(ic, RectF::new(bx - bs / 2.0, by - bs / 2.0, bs, bs), 1.0);
+                }
+            }
+        }
+
+        // Titre, artiste, progression.
+        if let Some((a, b)) = span(MediaPart::Title) {
+            let line = (thickness - 2.0 * inset) / 2.0;
+            let top = mid - line * 0.98;
+            let title = if m.title.is_empty() { "Lecture en cours" } else { m.title.as_str() };
+            let hot = hover == Some(MediaPart::Title);
+            p.text(title, &fonts.media_title, to_client(a, top, b, top + line), if hot { accent } else { look.text });
+            if !m.artist.is_empty() {
+                p.text(&m.artist, &fonts.media_artist, to_client(a, top + line * 0.92, b, top + line * 1.62), look.text.with_alpha(0.68));
+            }
+            if m.duration > 0.0 {
+                let k = (m.position_now() / m.duration).clamp(0.0, 1.0) as f32;
+                let v = mid + line * 0.78;
+                let track = to_client(a, v - 1.0 * s, b, v + 1.0 * s);
+                p.fill_rr(track, 1.0 * s, look.text.with_alpha(0.14));
+                if k > 0.0 {
+                    let done = RectF::new(track.x, track.y, track.w * k, track.h);
+                    let bar = p.linear(done.x, done.y, done.x + done.w.max(1.0), done.y, &[(0.0, accent.with_alpha(0.35)), (1.0, accent)])?;
+                    p.fill_rr_with(done, 1.0 * s, &bar.cast()?);
+                    let (hx, hy) = (done.x + done.w, done.y + done.h / 2.0);
+                    p.glow(hx, hy, 6.0 * s, accent.with_alpha(0.8))?;
+                    p.fill_ellipse(hx, hy, 1.8 * s, 1.8 * s, white);
+                }
             }
         }
         Ok(())

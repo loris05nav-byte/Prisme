@@ -18,6 +18,38 @@ impl Rgba {
         Self::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
     }
 
+    /// Couleur dominante d'une image BGRA : la teinte la plus présente en pondérant par la
+    /// vivacité (le noir et le gris d'une pochette ne l'emportent pas), éclaircie pour rester
+    /// visible à travers le verre. Image sans couleur : sa moyenne.
+    pub fn dominant(bgra: &[u8]) -> Option<Rgba> {
+        let mut bins = [[0.0f32; 4]; 12]; // poids, r, g, b
+        let mut avg = [0.0f32; 3];
+        let mut n = 0.0;
+        for px in bgra.chunks_exact(4).filter(|p| p[3] > 127) {
+            let (b, g, r) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            avg = [avg[0] + r, avg[1] + g, avg[2] + b];
+            n += 1.0;
+            let max = r.max(g).max(b);
+            let d = max - r.min(g).min(b);
+            if d < 0.15 || max < 0.2 {
+                continue;
+            }
+            let hue = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+            let w = d * d;
+            let bin = &mut bins[(hue * 2.0) as usize % 12];
+            *bin = [bin[0] + w, bin[1] + r * w, bin[2] + g * w, bin[3] + b * w];
+        }
+        if n == 0.0 {
+            return None;
+        }
+        let best = bins.iter().max_by(|a, b| a[0].total_cmp(&b[0]))?;
+        // Moins de 1 % de pixels vraiment colorés : pochette considérée noir et blanc.
+        let [r, g, b] = if best[0] > n * 0.002 { [best[1] / best[0], best[2] / best[0], best[3] / best[0]] } else { [avg[0] / n, avg[1] / n, avg[2] / n] };
+        let k = 0.85 / r.max(g).max(b).max(0.05);
+        let k = k.max(1.0);
+        Some(Rgba::new((r * k).min(1.0), (g * k).min(1.0), (b * k).min(1.0), 1.0))
+    }
+
     pub fn with_alpha(self, a: f32) -> Self {
         Self { a: a.clamp(0.0, 1.0), ..self }
     }
@@ -89,6 +121,17 @@ mod tests {
         assert_eq!(Rgba::from_hex("#fff").unwrap().to_hex(), "#FFFFFFFF");
         assert!(Rgba::from_hex("123456").is_none());
         assert!(Rgba::from_hex("#12345").is_none());
+    }
+
+    #[test]
+    fn dominant_prefers_vivid_hue_over_black() {
+        // 3 pixels noirs, 1 rouge sombre, 1 vert moins présent en vivacité (ordre BGRA).
+        let img = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 20, 20, 160, 255, 90, 120, 90, 255];
+        let c = Rgba::dominant(&img).unwrap();
+        assert!(c.r > 0.8 && c.g < 0.2 && c.b < 0.2, "{c:?}");
+        let gray = Rgba::dominant(&[100, 100, 100, 255]).unwrap();
+        assert!((gray.r - gray.b).abs() < 0.01 && gray.r > 0.8);
+        assert!(Rgba::dominant(&[0, 0, 0, 0]).is_none());
     }
 
     #[test]
