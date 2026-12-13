@@ -8,7 +8,7 @@ use crate::items::{self, Kind};
 use prisme_core::{Config, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
 use prisme_render::{Gpu, IconCache};
 use prisme_win::media::{Command as MediaCmd, Media};
-use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, windows_list};
+use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, update, windows_list};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -40,6 +40,7 @@ const TIMER_RELOAD: usize = 12;
 /// et la souris contre le bord pour le masquage automatique (~16 fois/s).
 const TIMER_ZOOM: usize = 14;
 const TIMER_DISPLAY: usize = 13;
+const TIMER_UPDATE: usize = 15;
 
 const CMD_OPEN: usize = 1;
 const CMD_PIN: usize = 2;
@@ -155,6 +156,8 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
         app.rebuild_docks();
         app.schedule_clock();
         unsafe { SetTimer(Some(app.host), TIMER_ZOOM, 60, None) };
+        // Première recherche de mise à jour une minute après le démarrage.
+        unsafe { SetTimer(Some(app.host), TIMER_UPDATE, 60_000, None) };
     });
     Ok(())
 }
@@ -1004,6 +1007,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             let _ = KillTimer(Some(hwnd), TIMER_RELOAD);
                         }
                         app.reload();
+                    }
+                    TIMER_UPDATE => {
+                        // Pas pendant un jeu ou une vidéo en plein écran : on repasse dans 10 min.
+                        let busy = app.docks.iter().any(|d| d.fullscreen);
+                        unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, if busy { 10 * 60_000 } else { 6 * 3_600_000 }, None) };
+                        if !busy && app.config.general.auto_update && update::is_installed() {
+                            if let Err(e) = update::auto_update(prisme_core::VERSION) {
+                                paths::log(&format!("mise à jour automatique impossible : {e}"));
+                            }
+                        }
                     }
                     TIMER_DISPLAY => {
                         unsafe {

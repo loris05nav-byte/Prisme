@@ -10,6 +10,10 @@ pub fn show(s: &mut Settings, ui: &mut Ui) {
         row(ui, "Mode économie de ressources", "Aussi accessible depuis Accueil et Performances.", |ui| toggle(ui, &mut s.draft.performance.eco_mode));
     });
     ui.add_space(12.0);
+    card(ui, "Mises à jour", |ui| {
+        row(ui, "Mettre à jour automatiquement", "Prisme cherche une nouvelle version au démarrage puis toutes les 6 heures, et l'installe tout seul (le dock redémarre). Vos réglages sont conservés.", |ui| toggle(ui, &mut s.draft.general.auto_update));
+    });
+    ui.add_space(12.0);
     card(ui, "Langue", |ui| {
         row(ui, "Langue", "Pour l'instant, seule la date de l'horloge est traduite ; l'interface suivra.", |ui| {
             segmented(ui, &mut s.draft.general.language, &[(Language::Fr, "Français"), (Language::En, "English")])

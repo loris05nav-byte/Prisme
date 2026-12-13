@@ -25,7 +25,9 @@ Aucun outil à installer avant, aucun droit administrateur nécessaire. La comma
    automatique et deux raccourcis dans le menu Démarrer : **Prisme** et **Paramètres de Prisme** ;
 5. lance le dock.
 
-La même commande sert à **mettre à jour** : relancez-la, vos réglages sont conservés.
+Ensuite, Prisme **se met à jour tout seul** : il cherche une nouvelle version au démarrage puis toutes
+les 6 heures et l'installe en conservant vos réglages. Pour l'empêcher : Paramètres → Général →
+Mises à jour. La même commande permet aussi de mettre à jour à la main.
 
 Configuration requise : Windows 10 version 1803 ou plus récente, ou Windows 11, en 64 bits. La
 fenêtre des paramètres utilise OpenGL (présent sur tout PC avec un pilote graphique ; certaines

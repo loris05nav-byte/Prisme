@@ -24,7 +24,8 @@ Une valeur hors limites est ramenée dans sa plage ; un fichier illisible est mi
 | `autostart` | `true` / `false` | Lance Prisme à l'ouverture de session (clé Run de l'utilisateur). |
 | `language` | `"fr"` / `"en"` | Langue de la date de l'horloge (les menus seront traduits plus tard). |
 | `taskbar_mode` | `"keep"` / `"auto-hide"` / `"hide"` | Garder la barre Windows / la passer en masquage automatique / la cacher pendant que Prisme tourne. |
-| `check_updates`, `notifications` | | Réservés : sans effet pour l'instant, non affichés dans l'application. |
+| `auto_update` | booléen | Installe seul les nouvelles versions publiées sur GitHub (au démarrage, puis toutes les 6 h). Activé par défaut. |
+| `notifications` | | Réservé : sans effet pour l'instant, non affiché dans l'application. |
 
 ## [appearance]
 

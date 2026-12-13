@@ -51,7 +51,8 @@ fn default_pins() -> Vec<PinnedApp> {
 pub struct General {
     pub autostart: bool,
     pub language: Language,
-    pub check_updates: bool,
+    /// Installe seul les nouvelles versions publiées (vérifiées au démarrage puis toutes les 6 h).
+    pub auto_update: bool,
     pub notifications: bool,
     /// Ce que Prisme fait de la barre des tâches Windows.
     pub taskbar_mode: TaskbarMode,
@@ -62,7 +63,7 @@ impl Default for General {
         Self {
             autostart: false,
             language: Language::Fr,
-            check_updates: false,
+            auto_update: true,
             notifications: true,
             taskbar_mode: TaskbarMode::Keep,
         }

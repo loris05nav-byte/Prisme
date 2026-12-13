@@ -20,5 +20,6 @@ pub mod paths;
 pub mod process;
 pub mod shell;
 pub mod taskbar;
+pub mod update;
 pub mod util;
 pub mod windows_list;
