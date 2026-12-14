@@ -13,6 +13,8 @@ use windows::Win32::Foundation::HMODULE;
 use windows::core::{Interface, Result};
 
 /// Ressources GPU partagées par toutes les fenêtres de Prisme (une seule instance par processus).
+/// `clone` ne copie que des références COM : c'est toujours le même appareil.
+#[derive(Clone)]
 pub struct Gpu {
     pub d3d: ID3D11Device,
     pub dxgi_factory: IDXGIFactory2,

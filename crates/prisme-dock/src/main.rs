@@ -16,6 +16,8 @@ mod geom;
 mod guardian;
 #[cfg(windows)]
 mod items;
+#[cfg(windows)]
+mod menu;
 
 #[cfg(not(windows))]
 fn main() {

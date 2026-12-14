@@ -52,7 +52,11 @@ Avec les réglages installés par la commande :
   navigateur…) : pochette et logo de l'application, précédent / lecture-pause / suivant,
   répétition du morceau, titre et progression. La barre prend la couleur de la pochette.
 
-Tout se règle dans **Paramètres de Prisme** (bouton ⚙ du dock, clic droit sur le dock, ou menu
+Un clic sur le bouton ⚙ ouvre les **réglages rapides** (barre flottante, pleine largeur, alignement,
+horloge, lecteur…, appliqués en direct). Le clic droit sur une icône ouvre son menu (fenêtres, épingler,
+fermer).
+
+Tout se règle dans **Paramètres de Prisme** (« Tous les paramètres… » dans les réglages rapides, ou menu
 Démarrer), page **Barre des tâches** : pleine largeur, alignement des icônes, mode flottant (jamais,
 avec une application ouverte, ou sauf application agrandie), masquage, taille, arrondi, opacité…
 Les changements s'appliquent en direct. Liste complète des réglages : [docs/PARAMETRES.md](docs/PARAMETRES.md).

@@ -15,6 +15,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -91,15 +92,20 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 enum After {
     None,
     Menu { dock: usize, item: Option<usize>, at: POINT },
+    /// Réglages rapides du bouton ⚙.
+    Quick { dock: usize, at: POINT },
 }
 
 fn instance() -> windows::Win32::Foundation::HINSTANCE {
     unsafe { GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default() }
 }
 
-fn register_class(name: PCWSTR, proc_: WNDPROC) {
+fn register_class(name: PCWSTR, proc_: WNDPROC, black: bool) {
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
+        // Fond noir : transparent sous le flou acrylique, au lieu d'une zone non peinte (blanche).
+        style: if black { CS_HREDRAW | CS_VREDRAW } else { WNDCLASS_STYLES(0) },
+        hbrBackground: if black { HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0) } else { HBRUSH::default() },
         lpfnWndProc: proc_,
         hInstance: instance(),
         lpszClassName: name,
@@ -110,9 +116,9 @@ fn register_class(name: PCWSTR, proc_: WNDPROC) {
 }
 
 pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::core::Result<()> {
-    register_class(w!("Prisme.DockHost"), Some(host_proc));
-    register_class(w!("Prisme.Dock"), Some(content_proc));
-    register_class(w!("Prisme.Glass"), Some(backdrop_proc));
+    register_class(w!("Prisme.DockHost"), Some(host_proc), false);
+    register_class(w!("Prisme.Dock"), Some(content_proc), false);
+    register_class(w!("Prisme.Glass"), Some(backdrop_proc), true);
     let host = unsafe {
         CreateWindowExW(WS_EX_TOOLWINDOW, w!("Prisme.DockHost"), w!("Prisme"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
     };
@@ -686,7 +692,6 @@ unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_ERASEBKGND => LRESULT(1),
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -742,6 +747,13 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let (idx, _) = app.docks[i].hit(&look, u, v);
             if let (Some((p, _)), Some(x)) = (pressed, idx) {
                 if p == x {
+                    if app.docks[i].items.get(x).is_some_and(|it| it.kind == Kind::Settings) {
+                        let mut at = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut at);
+                        }
+                        return After::Quick { dock: i, at };
+                    }
                     app.activate_item(i, x, false, u);
                     app.redraw(i);
                 }
@@ -827,6 +839,10 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             show_menu(dock, item, at);
             LRESULT(0)
         }
+        Some(After::Quick { dock, at }) => {
+            show_quick(dock, at);
+            LRESULT(0)
+        }
         Some(After::None) => LRESULT(0),
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -877,62 +893,159 @@ fn file_key(p: &std::path::Path) -> String {
 }
 
 fn show_menu(dock: usize, item: Option<usize>, at: POINT) {
+    use crate::menu::Row;
     // Construction du menu (état emprunté brièvement), puis boucle modale sans emprunt.
     let built = with(|app| {
-        let d = app.docks.get_mut(dock)?;
+        let gpu = app.gpu.clone()?;
+        let look = app.look(app.docks.get(dock)?);
+        let px = app.docks[dock].icon_px();
+        let it = item.and_then(|i| app.docks[dock].items.get(i).cloned());
+        let icon = it.as_ref().and_then(|i| i.icon_key()).and_then(|k| app.icons.get(&format!("{k}@{px}")));
+        let d = &mut app.docks[dock];
         d.menu_open = true;
-        let it = item.and_then(|i| d.items.get(i).cloned());
-        let host = app.host;
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            let add = |id: usize, text: &str| {
-                let t = prisme_win::util::Wide::new(text);
-                let _ = AppendMenuW(menu, MF_STRING, id, t.pcwstr());
-            };
-            let sep = || {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            };
-            if let Some(it) = it.as_ref().filter(|i| i.kind == Kind::App) {
-                for (k, w) in it.windows.iter().enumerate().take(20) {
-                    let title: String = w.title.chars().take(60).collect();
-                    add(CMD_WINDOW + k, &title);
-                }
-                if !it.windows.is_empty() {
-                    sep();
-                }
-                if !it.launch.is_empty() {
-                    add(CMD_OPEN, if it.windows.is_empty() { "Ouvrir" } else { "Nouvelle fenêtre" });
-                    if it.pin.is_some() {
-                        add(CMD_UNPIN, "Retirer du dock");
-                    } else {
-                        add(CMD_PIN, "Épingler au dock");
-                    }
-                    add(CMD_REVEAL, "Ouvrir l'emplacement du fichier");
-                }
-                if !it.windows.is_empty() {
-                    add(CMD_CLOSE, if it.windows.len() > 1 { "Fermer toutes les fenêtres" } else { "Fermer la fenêtre" });
-                }
-                sep();
+        let look = d.tinted(&look);
+        let mut rows = Vec::new();
+        let add = |rows: &mut Vec<Row>, id: usize, text: &str, glyph: char| {
+            rows.push(Row::Item { id, text: text.to_string(), glyph, icon: None, danger: id == CMD_CLOSE || id == CMD_QUIT });
+        };
+        if let Some(it) = it.as_ref().filter(|i| i.kind == Kind::App) {
+            rows.push(Row::Header { text: it.name.clone(), icon: icon.clone() });
+            for (k, w) in it.windows.iter().enumerate().take(20) {
+                let title: String = w.title.chars().take(80).collect();
+                rows.push(Row::Item { id: CMD_WINDOW + k, text: title, glyph: '\u{E7C4}', icon: icon.clone(), danger: false });
             }
-            add(CMD_SETTINGS, "Paramètres de Prisme…");
-            add(CMD_TASKMGR, "Gestionnaire des tâches");
-            if taskbar::is_modified() {
-                add(CMD_RESTORE_TASKBAR, "Restaurer la barre des tâches Windows");
+            if !it.windows.is_empty() {
+                rows.push(Row::Sep);
             }
-            sep();
-            add(CMD_QUIT, "Quitter Prisme");
-            Some((menu, host))
+            if !it.launch.is_empty() {
+                add(&mut rows, CMD_OPEN, if it.windows.is_empty() { "Ouvrir" } else { "Nouvelle fenêtre" }, '\u{E8A7}');
+                if it.pin.is_some() {
+                    add(&mut rows, CMD_UNPIN, "Retirer du dock", '\u{E77A}');
+                } else {
+                    add(&mut rows, CMD_PIN, "Épingler au dock", '\u{E718}');
+                }
+                add(&mut rows, CMD_REVEAL, "Ouvrir l'emplacement du fichier", '\u{E838}');
+            }
+            rows.push(Row::Sep);
         }
+        add(&mut rows, CMD_SETTINGS, "Paramètres de Prisme…", '\u{E713}');
+        add(&mut rows, CMD_TASKMGR, "Gestionnaire des tâches", '\u{E9D9}');
+        if taskbar::is_modified() {
+            add(&mut rows, CMD_RESTORE_TASKBAR, "Restaurer la barre des tâches Windows", '\u{E72C}');
+        }
+        rows.push(Row::Sep);
+        add(&mut rows, CMD_QUIT, "Quitter Prisme", '\u{E7E8}');
+        // Tout en bas : fermer les fenêtres de l'appli cliquée.
+        if let Some(it) = it.as_ref().filter(|i| i.kind == Kind::App && !i.windows.is_empty()) {
+            rows.push(Row::Sep);
+            add(&mut rows, CMD_CLOSE, if it.windows.len() > 1 { "Fermer toutes les fenêtres" } else { "Fermer la fenêtre" }, '\u{E711}');
+        }
+        Some((gpu, menu_spec(d, &look, rows, at)))
     })
     .flatten();
-    let Some((menu, host)) = built else { return };
-    let cmd = unsafe {
-        let _ = SetForegroundWindow(host);
-        let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, None, host, None);
-        let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        r.0 as usize
+    run_menu(dock, item, built, &mut |_, _| {});
+}
+
+fn menu_spec(d: &Dock, look: &Look, rows: Vec<crate::menu::Row>, at: POINT) -> crate::menu::Spec {
+    crate::menu::Spec {
+        rows,
+        at,
+        monitor: d.monitor.rect,
+        scale: d.scale(),
+        edge: d.edge(),
+        accent: look.glass.accent,
+        tint: look.glass.tint,
+        text: look.text,
+        light: look.light,
+        win11: look.win11,
+        intensity: look.glass.intensity,
+        speed: look.speed,
+    }
+}
+
+const Q_FLOAT: usize = 200;
+const Q_AUTOHIDE: usize = 201;
+const Q_FULL: usize = 202;
+const Q_ALIGN: usize = 203;
+const Q_CLOCK: usize = 204;
+const Q_MEDIA: usize = 205;
+const Q_ZOOM: usize = 206;
+const Q_AUTOSTART: usize = 207;
+const Q_UPDATE: usize = 208;
+const ALIGNS: [prisme_core::Align; 3] = [prisme_core::Align::Left, prisme_core::Align::Center, prisme_core::Align::Right];
+
+/// Bouton ⚙ : réglages rapides appliqués en direct, et accès à tous les paramètres.
+fn show_quick(dock: usize, at: POINT) {
+    use crate::menu::Row;
+    let built = with(|app| {
+        let gpu = app.gpu.clone()?;
+        let look = app.look(app.docks.get(dock)?);
+        let c = &app.config;
+        let t = |id, text: &str, glyph, on| Row::Toggle { id, text: text.to_string(), glyph, on };
+        let rows = vec![
+            Row::Header { text: "RÉGLAGES RAPIDES".into(), icon: None },
+            t(Q_FLOAT, "Barre flottante", '\u{E7C4}', c.dock.float_when != FloatWhen::Never),
+            t(Q_AUTOHIDE, "Cacher la barre flottante", '\u{E890}', c.dock.float_autohide),
+            t(Q_FULL, "Pleine largeur", '\u{E740}', c.dock.full_width),
+            Row::Choice {
+                id: Q_ALIGN,
+                text: "Alignement des icônes".into(),
+                glyph: '\u{E8E4}',
+                options: vec!["Gauche".into(), "Centre".into(), "Droite".into()],
+                index: ALIGNS.iter().position(|a| *a == c.dock.align).unwrap_or(1),
+            },
+            t(Q_ZOOM, "Agrandissement au survol", '\u{E71E}', c.dock.magnification > 1.0),
+            t(Q_CLOCK, "Horloge", '\u{E823}', c.dock.show_clock),
+            t(Q_MEDIA, "Lecteur de musique", '\u{E8D6}', c.dock.media_player),
+            Row::Sep,
+            t(Q_AUTOSTART, "Lancer au démarrage", '\u{E768}', c.general.autostart),
+            t(Q_UPDATE, "Mises à jour automatiques", '\u{E895}', c.general.auto_update),
+            Row::Sep,
+            Row::Item { id: CMD_SETTINGS, text: "Tous les paramètres…".into(), glyph: '\u{E713}', icon: None, danger: false },
+        ];
+        let d = &mut app.docks[dock];
+        d.menu_open = true;
+        let look = d.tinted(&look);
+        Some((gpu, menu_spec(d, &look, rows, at)))
+    })
+    .flatten();
+    run_menu(dock, None, built, &mut |id, v| {
+        with(|app| {
+            let mut c = app.config.clone();
+            let on = v != 0;
+            match id {
+                Q_FLOAT => c.dock.float_when = if on { FloatWhen::AppOpen } else { FloatWhen::Never },
+                Q_AUTOHIDE => c.dock.float_autohide = on,
+                Q_FULL => c.dock.full_width = on,
+                Q_ALIGN => c.dock.align = ALIGNS[v.min(2)],
+                Q_ZOOM => c.dock.magnification = if on { 1.5 } else { 1.0 },
+                Q_CLOCK => c.dock.show_clock = on,
+                Q_MEDIA => c.dock.media_player = on,
+                Q_AUTOSTART => c.general.autostart = on,
+                Q_UPDATE => c.general.auto_update = on,
+                _ => return,
+            }
+            // Même chemin que la fenêtre des paramètres : fichier enregistré, puis rechargé.
+            if let Err(e) = app.store.save(&c) {
+                paths::log(&format!("enregistrement impossible : {e}"));
+                return;
+            }
+            app.reload();
+        });
+    });
+}
+
+/// Boucle modale d'un menu, puis action choisie et remise à zéro du survol du dock.
+fn run_menu(dock: usize, item: Option<usize>, built: Option<(Gpu, crate::menu::Spec)>, act: &mut dyn FnMut(usize, usize)) {
+    let Some((gpu, spec)) = built else {
+        with(|app| {
+            if let Some(d) = app.docks.get_mut(dock) {
+                d.menu_open = false;
+            }
+        });
+        return;
     };
+    let cmd = crate::menu::run(gpu, spec, act);
     with(|app| {
         if let Some(d) = app.docks.get_mut(dock) {
             d.menu_open = false;

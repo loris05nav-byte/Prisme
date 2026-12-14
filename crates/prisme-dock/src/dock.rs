@@ -13,7 +13,7 @@ use prisme_win::{accent, accent::Backdrop, icons, media::MediaInfo, monitors::Mo
 use std::time::Instant;
 use windows::Win32::{
     Foundation::{HWND, RECT},
-    Graphics::{DirectWrite::*, Gdi::CreateRoundRectRgn, Gdi::SetWindowRgn},
+    Graphics::{DirectWrite::*, Gdi::CreateRectRgn, Gdi::CreateRoundRectRgn, Gdi::RDW_ERASE, Gdi::RDW_ERASENOW, Gdi::RDW_INVALIDATE, Gdi::RDW_UPDATENOW, Gdi::RedrawWindow, Gdi::SetWindowRgn},
     UI::WindowsAndMessaging::*,
 };
 use windows::core::{Interface, Result};
@@ -77,6 +77,8 @@ pub struct Dock {
     pub drag: Option<Drag>,
     expanded: bool,
     win: RECT,
+    /// Zone interactive (écran) : la région de la fenêtre de contenu, qui elle ne change pas de taille.
+    hit: RECT,
     bar: RECT,
     bar_radius: i32,
     backdrop_hidden: bool,
@@ -199,6 +201,7 @@ impl Dock {
             drag: None,
             expanded: false,
             win: RECT::default(),
+            hit: RECT::default(),
             bar: RECT::default(),
             bar_radius: -1,
             backdrop_hidden: false,
@@ -441,6 +444,18 @@ impl Dock {
         (u0, v0.floor(), u1, (top - shift).ceil())
     }
 
+    /// Rectangle fixe de la fenêtre de contenu (repère dock) : tout le bord, à la hauteur du dock
+    /// agrandi. Elle ne fait que se déplacer (masquage) : la redimensionner afficherait, le temps
+    /// d'une image, l'ancienne image calée en haut de la fenêtre (reflet parasite au survol).
+    fn window_bounds(&self, look: &Look, thickness: f32) -> (f32, f32, f32, f32) {
+        let sm = self.shadow_margin();
+        let m = look.margin * self.scale;
+        let v0 = (m - sm).max(0.0);
+        let h = (m + thickness + self.overflow(look) + sm - v0).ceil();
+        let v0 = (v0 - self.hide_shift(look, thickness)).floor();
+        (0.0, v0, self.frame.main_len().floor(), v0 + h)
+    }
+
     // ------------------------------------------------------------------ apparence
 
     pub fn apply_backdrop(&mut self, config: &Config) {
@@ -639,7 +654,7 @@ impl Dock {
                 Edge::Left => x <= m.left + 2,
                 Edge::Right => x >= m.right - 3,
             };
-        let w = self.win;
+        let w = self.hit;
         let over = x >= w.left && x < w.right && y >= w.top && y < w.bottom && !self.is_hidden();
         if at_edge || over || self.cursor.is_some() || self.menu_open || self.drag.is_some() {
             self.away = 0;
@@ -795,20 +810,15 @@ impl Dock {
         if self.tint.iter().any(|t| !t.settled()) {
             self.kick();
         }
-        let mut tinted = look.clone();
-        let k = self.tint[3].value;
-        if k > 0.0 {
-            let c = self.tint_color();
-            tinted.glass.accent = tinted.glass.accent.lerp(c.with_alpha(tinted.glass.accent.a), (k * 1.6).min(1.0));
-            let deep = if tinted.light { c.lerp(Rgba::new(1.0, 1.0, 1.0, 1.0), 0.6) } else { Rgba::new(c.r * 0.35, c.g * 0.35, c.b * 0.35, 1.0) };
-            tinted.glass.tint = tinted.glass.tint.lerp(deep.with_alpha(tinted.glass.tint.a), k);
-        }
+        let tinted = self.tinted(look);
         let look = &tinted;
         let s = self.scale;
         let l = self.layout(look);
         let slots = self.slots(look);
         let rest_len = layout::rest_length(&slots, &self.params(look));
-        let (wu0, wv0, wu1, wv1) = self.window_span(look, rest_len, l.thickness);
+        let (hu0, hv0, hu1, hv1) = self.window_span(look, rest_len, l.thickness);
+        let hit = self.frame.rect_i(hu0, hv0, hu1, hv1);
+        let (wu0, wv0, wu1, wv1) = self.window_bounds(look, l.thickness);
         let win = self.frame.rect_i(wu0, wv0, wu1, wv1);
         let (w, h) = ((win.right - win.left) as u32, (win.bottom - win.top) as u32);
 
@@ -818,6 +828,15 @@ impl Dock {
                 let _ = SetWindowPos(self.content, Some(HWND_TOPMOST), win.left, win.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
             self.win = win;
+            self.hit = RECT { left: -1, ..RECT::default() }; // force la mise à jour de la région
+        }
+        // La région limite les clics à la zone utile : autour, ils passent aux fenêtres dessous.
+        if hit != self.hit {
+            self.hit = hit;
+            unsafe {
+                let rgn = CreateRectRgn(hit.left - win.left, hit.top - win.top, hit.right - win.left, hit.bottom - win.top);
+                SetWindowRgn(self.content, Some(rgn), false);
+            }
         }
         match self.surface.as_mut() {
             Some(sf) => sf.resize(gpu, w, h)?,
@@ -859,6 +878,9 @@ impl Dock {
                 let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, r_px, r_px);
                 // La fenêtre devient propriétaire de la région : pas de DeleteObject ici.
                 SetWindowRgn(self.backdrop, Some(rgn), true);
+                // Peint tout de suite le fond noir (transparent sous l'acrylique) : une zone
+                // jamais peinte apparaît en blanc.
+                let _ = RedrawWindow(Some(self.backdrop), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_UPDATENOW);
             }
         }
         let to_client = |u0: f32, v0: f32, u1: f32, v1: f32| {
@@ -1075,6 +1097,23 @@ impl Dock {
         Ok(())
     }
 
+    /// Apparence teintée par la couleur de la pochette en cours (accent et verre).
+    pub fn tinted(&self, look: &Look) -> Look {
+        let mut tinted = look.clone();
+        let k = self.tint[3].value;
+        if k > 0.0 {
+            let c = self.tint_color();
+            tinted.glass.accent = tinted.glass.accent.lerp(c.with_alpha(tinted.glass.accent.a), (k * 1.6).min(1.0));
+            let deep = if tinted.light { c.lerp(Rgba::new(1.0, 1.0, 1.0, 1.0), 0.6) } else { Rgba::new(c.r * 0.35, c.g * 0.35, c.b * 0.35, 1.0) };
+            tinted.glass.tint = tinted.glass.tint.lerp(deep.with_alpha(tinted.glass.tint.a), k);
+        }
+        tinted
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     fn tint_color(&self) -> Rgba {
         Rgba::new(self.tint[0].value, self.tint[1].value, self.tint[2].value, 1.0)
     }
@@ -1235,6 +1274,7 @@ impl Dock {
         if visible {
             // Force le repositionnement à la prochaine image.
             self.win = RECT::default();
+            self.hit = RECT::default();
             self.bar = RECT::default();
         }
     }
