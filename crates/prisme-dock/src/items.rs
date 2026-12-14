@@ -15,6 +15,8 @@ pub enum Kind {
     Settings,
     /// Lecteur de musique (média en cours de Windows).
     Media,
+    /// Bouton ⌃ des applis de la zone de notification.
+    Tray,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +157,9 @@ pub fn build(config: &Config, windows: &[WindowInfo], media: Option<&str>, resol
         let mut it = Item::button(Kind::Media, "Lecteur");
         it.icon = IconSrc::Path(icon.to_string());
         out.push(it);
+    }
+    if d.tray {
+        out.push(Item::button(Kind::Tray, "Icônes cachées"));
     }
     if d.show_clock || d.show_settings_button {
         out.push(Item::button(Kind::Separator, ""));

@@ -144,14 +144,31 @@ pub fn foreground() -> HWND {
 
 /// Met la fenêtre au premier plan (et la restaure si elle est réduite).
 pub fn activate(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let done = || GetForegroundWindow() == hwnd;
+        // Accepté par Windows : le passage au premier plan se termine de lui-même.
         if SetForegroundWindow(hwnd).as_bool() {
             return;
         }
-        // Windows refuse parfois le premier plan : un appui simulé sur Alt lève le verrou
+        // Windows refuse souvent le premier plan à une autre appli que celle qui l'a :
+        // on partage un instant la file d'entrée de la fenêtre active, ce qui lève le verrou.
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        if done() {
+            return;
+        }
+        // Dernier recours : un appui simulé sur Alt lève aussi le verrou
         // (technique documentée par Microsoft pour les lanceurs d'applications).
         let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
             r#type: INPUT_KEYBOARD,
@@ -159,17 +176,33 @@ pub fn activate(hwnd: HWND) {
         };
         SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
         let _ = SetForegroundWindow(hwnd);
+        if !done() {
+            SwitchToThisWindow(hwnd, true);
+        }
     }
 }
 
 /// Agrandit une fenêtre redimensionnable (bouton Agrandir présent) ; les boîtes de dialogue
 /// et fenêtres de taille fixe sont laissées telles quelles.
 pub fn maximize_if_resizable(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     unsafe {
+        // Fenêtre encore valide, affichée, prête (pas bloquée par une boîte modale ni figée).
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !is_taskbar_window(hwnd)
+            || !IsWindowEnabled(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+        {
+            return;
+        }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let resizable = style & WS_THICKFRAME.0 != 0 && style & WS_MAXIMIZEBOX.0 != 0;
-        if resizable && !IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        // Écrans de démarrage et lanceurs : fenêtres popup, jamais agrandies.
+        if resizable && style & WS_POPUP.0 == 0 {
+            // Asynchrone : ne bloque ni le dock ni l'appli qui démarre.
+            let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
         }
     }
 }

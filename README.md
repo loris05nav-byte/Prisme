@@ -51,6 +51,14 @@ Avec les réglages installés par la commande :
 - **Lecteur de musique** dans la barre dès qu'une application joue un média (Spotify,
   navigateur…) : pochette et logo de l'application, précédent / lecture-pause / suivant,
   répétition du morceau, titre et progression. La barre prend la couleur de la pochette.
+- **Aperçu des fenêtres** : restez un instant sur l'icône d'une application ouverte pour voir ses
+  fenêtres en miniature ; un clic l'amène au premier plan, la croix la ferme.
+- **Glisser un fichier vers une application** : amenez un fichier, une image ou un lien sur son
+  icône, attendez une demi-seconde, sa fenêtre passe devant et vous pouvez déposer.
+- **Volume à la molette** : molette sur la barre pour monter ou baisser le son, avec un petit
+  indicateur animé.
+- **Icônes cachées** (option) : un bouton ⌃ liste les applications de la zone de notification
+  (Discord, OneDrive…) ; clic pour ouvrir, clic droit pour l'emplacement ou forcer la fermeture.
 
 Un clic sur le bouton ⚙ ouvre les **réglages rapides** (barre flottante, pleine largeur, alignement,
 horloge, lecteur…, appliqués en direct). Le clic droit sur une icône ouvre son menu (fenêtres, épingler,

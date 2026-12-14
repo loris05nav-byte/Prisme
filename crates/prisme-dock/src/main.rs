@@ -18,6 +18,10 @@ mod guardian;
 mod items;
 #[cfg(windows)]
 mod menu;
+#[cfg(windows)]
+mod osd;
+#[cfg(windows)]
+mod preview;
 
 #[cfg(not(windows))]
 fn main() {

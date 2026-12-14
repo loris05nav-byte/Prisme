@@ -31,6 +31,8 @@ pub fn show(s: &mut Settings, ui: &mut Ui) {
             row(ui, "Opacité flottante", "Plus bas = plus transparent.", |ui| slider(ui, &mut d.float_opacity, 0.0..=1.0, "", 2));
         });
         row(ui, "Agrandir les applications", "Chaque nouvelle fenêtre s'ouvre en plein écran (agrandie).", |ui| toggle(ui, &mut d.maximize_apps));
+        row(ui, "Icônes cachées", "Bouton ⌃ avec les applis de la zone de notification (Discord, OneDrive…).", |ui| toggle(ui, &mut d.tray));
+        row(ui, "Volume à la molette", "Molette sur la barre : monte ou baisse le son de l'appareil.", |ui| toggle(ui, &mut d.wheel_volume));
         row(ui, "Masquer en plein écran", "Jeux, vidéos et présentations.", |ui| toggle(ui, &mut d.hide_on_fullscreen));
         ui.add_enabled_ui(d.visibility == Visibility::Always, |ui| {
             row(ui, "Réserver l'espace", "Les fenêtres maximisées s'arrêtent au bord du dock.", |ui| toggle(ui, &mut d.reserve_space));

@@ -73,6 +73,11 @@ pub struct Dock {
     bounces: Vec<(String, f32)>,
     pub cursor: Option<(f32, f32)>,
     pub hover: Option<usize>,
+    /// Icône d'appli survolée : (élément, milieu du bord de la barre au-dessus, écran) pour l'aperçu.
+    /// Écrit pendant la peinture (qui ne prend `self` qu'en lecture).
+    pub anchor: std::cell::Cell<Option<(usize, f32, f32)>>,
+    /// Un aperçu de fenêtres est affiché pour ce dock : pas de bulle de nom en plus.
+    pub preview_on: bool,
     pub press: Option<(usize, f32)>,
     pub drag: Option<Drag>,
     expanded: bool,
@@ -185,6 +190,8 @@ impl Dock {
             items: Vec::new(),
             surface: None,
             fonts: None,
+            anchor: std::cell::Cell::new(None),
+            preview_on: false,
             scale,
             influence: Smooth::new(0.0, 14.0),
             reveal: Smooth::new(1.0, 18.0),
@@ -950,6 +957,7 @@ impl Dock {
         let pad = look.padding * s;
         let icon_base = self.eff.icon_size * s;
         let mut label: Option<(String, f32, f32)> = None; // texte, centre u, sommet v de l'icône
+        let mut anchor = None;
         for (i, (it, pl)) in self.items.iter().zip(&l.items).enumerate() {
             let uc = bu0 + pl.start + pl.len / 2.0 + self.shift(i);
             let hovered = self.hover == Some(i) && self.drag.is_none();
@@ -983,7 +991,7 @@ impl Dock {
                     });
                     self.paint_media(&p, gpu, cache, look, fonts, start, pl.len, bar_v0, l.thickness, part, to_client)?;
                 }
-                Kind::Start | Kind::Settings | Kind::App => {
+                Kind::Start | Kind::Settings | Kind::Tray | Kind::App => {
                     let size = icon_base * pl.scale;
                     let bounce = self.bounces.iter().find(|(k, _)| *k == it.identity()).map(|(_, t)| {
                         let decay = 1.0 - t / 0.9;
@@ -1005,6 +1013,10 @@ impl Dock {
                         Kind::Settings => {
                             p.fill_rr(r.inflate(-size * 0.08), size * 0.28, look.text.with_alpha(if hovered { 0.14 } else { 0.08 }));
                             p.text("\u{E713}", &fonts.glyph, r, look.text);
+                        }
+                        Kind::Tray => {
+                            p.fill_rr(r.inflate(-size * 0.08), size * 0.28, look.text.with_alpha(if hovered { 0.14 } else { 0.08 }));
+                            p.text("\u{E70E}", &fonts.glyph, r, look.text);
                         }
                         _ => {
                             let bmp = it.icon_key().and_then(|k| cache.get(&format!("{k}@{px}")));
@@ -1037,7 +1049,11 @@ impl Dock {
                             }
                         }
                     }
-                    if hovered {
+                    if hovered && it.kind == Kind::App {
+                        let (ax, ay) = self.frame.to_screen(uc, bar_v0 + l.thickness);
+                        anchor = Some((i, ax, ay));
+                    }
+                    if hovered && !(self.preview_on && it.kind == Kind::App) {
                         let text = match (it.kind, it.windows.len()) {
                             (Kind::App, 1) => it.windows[0].title.clone(),
                             (Kind::App, n) if n > 1 => format!("{} · {n} fenêtres", it.name),
@@ -1048,6 +1064,8 @@ impl Dock {
                 }
             }
         }
+
+        self.anchor.set(anchor);
 
         // Repère d'insertion : faisceau lumineux qui s'étire en apparaissant et pulse.
         let on = self.marker_on.value;
@@ -1108,6 +1126,11 @@ impl Dock {
             tinted.glass.tint = tinted.glass.tint.lerp(deep.with_alpha(tinted.glass.tint.a), k);
         }
         tinted
+    }
+
+    /// Zone interactive du dock, à l'écran.
+    pub fn zone(&self) -> RECT {
+        self.hit
     }
 
     pub fn scale(&self) -> f32 {

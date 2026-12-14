@@ -5,7 +5,7 @@
 
 use crate::dock::{Dock, Drag, Look, MediaPart, TIMER_ANIM, TIMER_HIDE};
 use crate::items::{self, Kind};
-use prisme_core::{Config, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
+use prisme_core::{Config, Edge, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
 use prisme_render::{Gpu, IconCache};
 use prisme_win::media::{Command as MediaCmd, Media};
 use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, update, windows_list};
@@ -42,6 +42,11 @@ const TIMER_RELOAD: usize = 12;
 const TIMER_ZOOM: usize = 14;
 const TIMER_DISPLAY: usize = 13;
 const TIMER_UPDATE: usize = 15;
+/// Survol prolongé d'une icône avant l'aperçu des fenêtres.
+const TIMER_PREVIEW: usize = 16;
+const PREVIEW_DELAY: u32 = 550;
+/// Survol pendant un glisser-déposer avant d'amener l'appli au premier plan (comme Windows).
+const DROP_DELAY: f32 = 0.55;
 
 const CMD_OPEN: usize = 1;
 const CMD_PIN: usize = 2;
@@ -71,11 +76,19 @@ pub struct App {
     resolved: HashMap<String, String>,
     /// Fenêtres déjà vues (`None` avant la première liste).
     seen_windows: Option<HashSet<isize>>,
+    /// Nouvelles fenêtres à agrandir une fois l'appli démarrée : (fenêtre, apparue à).
+    pending_max: Vec<(isize, std::time::Instant)>,
+    /// Molette fine (pavé tactile) cumulée jusqu'à un cran.
+    wheel_acc: i32,
     zoom_ticks: u32,
     guardian: Option<std::process::Child>,
     media: Media,
     /// Icône de l'appli qui joue un média (`None` : rien ne joue, pas de lecteur).
     media_icon: Option<String>,
+    /// (dock, élément) dont l'aperçu est demandé ou affiché.
+    preview_target: Option<(usize, usize)>,
+    /// Glisser-déposer venu d'une autre appli au-dessus du dock : (dock, élément, depuis, fait).
+    drop_hover: Option<(usize, Option<usize>, std::time::Instant, bool)>,
 }
 
 thread_local! {
@@ -92,6 +105,8 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 enum After {
     None,
     Menu { dock: usize, item: Option<usize>, at: POINT },
+    /// Applis de la zone de notification (bouton ⌃).
+    Tray { dock: usize, at: POINT },
     /// Réglages rapides du bouton ⚙.
     Quick { dock: usize, at: POINT },
 }
@@ -150,10 +165,14 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
         taskbar_created_msg,
         resolved: HashMap::new(),
         seen_windows: None,
+        pending_max: Vec::new(),
+        wheel_acc: 0,
         zoom_ticks: 0,
         guardian: None,
         media: Media::start(host, WM_APP_MEDIA),
         media_icon: None,
+        preview_target: None,
+        drop_hover: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with(|app| {
@@ -299,12 +318,41 @@ impl App {
         let now: HashSet<isize> = self.windows.iter().map(|w| w.hwnd).collect();
         if let Some(seen) = &self.seen_windows {
             if self.config.dock.maximize_apps {
+                let t = std::time::Instant::now();
                 for w in self.windows.iter().filter(|w| !seen.contains(&w.hwnd) && !w.minimized) {
-                    windows_list::maximize_if_resizable(w.handle());
+                    self.pending_max.push((w.hwnd, t));
                 }
             }
         }
         self.seen_windows = Some(now);
+    }
+
+    /// Agrandit les nouvelles fenêtres seulement une fois l'appli lancée : après un court délai
+    /// (écrans de démarrage, placement restauré par l'appli) et quand la fenêtre est au premier
+    /// plan, pour ne jamais passer devant une boîte de dialogue de l'appli au démarrage.
+    fn maximize_pending(&mut self) {
+        if self.pending_max.is_empty() {
+            return;
+        }
+        if !self.config.dock.maximize_apps {
+            self.pending_max.clear();
+            return;
+        }
+        let fg = windows_list::foreground().0 as isize;
+        self.pending_max.retain(|&(h, t)| {
+            let age = t.elapsed().as_secs_f32();
+            if age < 0.8 {
+                return true;
+            }
+            if age > 10.0 {
+                return false;
+            }
+            if h != fg {
+                return true;
+            }
+            windows_list::maximize_if_resizable(HWND(h as *mut _));
+            false
+        });
     }
 
     /// Barre flottante ou collée au bord, selon les fenêtres de chaque écran. Appelé à chaque
@@ -449,6 +497,191 @@ impl App {
         }
     }
 
+    /// Icône d'appli survolée (avec au moins une fenêtre) : aperçu après un survol prolongé,
+    /// tout de suite si un aperçu est déjà affiché (passage d'une icône à l'autre).
+    fn preview_hover(&mut self, di: usize) {
+        let d = &self.docks[di];
+        let target = d
+            .hover
+            .filter(|&x| d.drag.is_none() && !d.menu_open && d.items.get(x).is_some_and(|it| it.kind == Kind::App && !it.windows.is_empty()))
+            .map(|x| (di, x));
+        if target.is_none() && self.preview_target.is_some_and(|(pd, _)| pd != di) {
+            return;
+        }
+        if target == self.preview_target {
+            return;
+        }
+        self.preview_target = target;
+        unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_PREVIEW);
+        }
+        match target {
+            Some(_) if crate::preview::visible() => self.show_preview(),
+            Some(_) => unsafe {
+                SetTimer(Some(self.host), TIMER_PREVIEW, PREVIEW_DELAY, None);
+            },
+            None => {
+                crate::preview::release();
+                for d in &mut self.docks {
+                    d.preview_on = false;
+                }
+            }
+        }
+    }
+
+    /// Glisser-déposer venu d'ailleurs (fichier, image, lien…) : pendant le glisser, Windows ne
+    /// donne pas la souris au dock, on suit donc le curseur. Après un court survol d'une icône,
+    /// l'appli passe au premier plan pour y déposer ; plusieurs fenêtres : l'aperçu s'ouvre.
+    fn poll_drop(&mut self, pt: POINT) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        let held = unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0;
+        // Bouton tenu sans clic commencé sur le dock : quelque chose est glissé depuis ailleurs.
+        let external = held && self.docks.iter().all(|d| d.press.is_none() && d.drag.is_none() && !d.menu_open);
+        let over = if external {
+            self.docks.iter().position(|d| {
+                let w = d.zone();
+                pt.x >= w.left && pt.x < w.right && pt.y >= w.top && pt.y < w.bottom && !d.is_hidden()
+            })
+        } else {
+            None
+        };
+        let Some(di) = over else {
+            // Fin du glisser ou sortie du dock : le survol simulé s'efface.
+            if let Some((di, ..)) = self.drop_hover.take() {
+                if di < self.docks.len() {
+                    let look = self.look(&self.docks[di]);
+                    let d = &mut self.docks[di];
+                    d.hover = None;
+                    d.set_cursor(None, &look);
+                    self.redraw(di);
+                    self.preview_hover(di);
+                }
+            }
+            return;
+        };
+        let look = self.look(&self.docks[di]);
+        let d = &mut self.docks[di];
+        let mut c = pt;
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(d.content, &mut c);
+        }
+        let (u, v) = d.client_to_dock(c.x, c.y);
+        let (idx, inside) = d.hit(&look, u, v);
+        let idx = idx.filter(|_| inside);
+        d.hover = idx;
+        d.set_cursor(Some((u, v)), &look);
+        let target = idx.filter(|&x| d.items.get(x).is_some_and(|it| it.kind == Kind::App && !it.windows.is_empty()));
+        self.redraw(di);
+        let now = std::time::Instant::now();
+        match self.drop_hover {
+            Some((pd, pi, since, done)) if pd == di && pi == target => {
+                if !done && target.is_some() && since.elapsed().as_secs_f32() >= DROP_DELAY {
+                    self.drop_hover = Some((di, target, since, true));
+                    let Some(x) = target else { return };
+                    let wins = self.docks[di].items[x].windows.clone();
+                    if wins.len() == 1 {
+                        windows_list::activate(wins[0].handle());
+                    } else {
+                        // Plusieurs fenêtres : l'aperçu s'ouvre, on choisit en y restant.
+                        self.preview_target = Some((di, x));
+                        self.show_preview();
+                    }
+                }
+            }
+            _ => {
+                self.drop_hover = Some((di, target, now, false));
+                if target.is_none() {
+                    crate::preview::release();
+                }
+            }
+        }
+    }
+
+    /// Molette sur la barre : volume de l'appareil, par pas de 2 % par cran.
+    fn wheel(&mut self, di: usize, delta: i32) {
+        if !self.config.dock.wheel_volume || delta == 0 {
+            return;
+        }
+        if self.wheel_acc.signum() == -delta.signum() {
+            self.wheel_acc = 0;
+        }
+        self.wheel_acc += delta;
+        let notches = self.wheel_acc / 120;
+        if notches == 0 {
+            return;
+        }
+        self.wheel_acc -= notches * 120;
+        let Some((level, muted)) = prisme_win::volume::step(notches as f32 * 0.02) else { return };
+        let Some(gpu) = self.gpu.clone() else { return };
+        let Some(d) = self.docks.get(di) else { return };
+        let look = d.tinted(&self.look(d));
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let z = d.zone();
+        let (x, y) = (pt.x as f32, pt.y as f32);
+        let anchor = match d.edge() {
+            Edge::Bottom => (x, z.top as f32),
+            Edge::Top => (x, z.bottom as f32),
+            Edge::Left => (z.right as f32, y),
+            Edge::Right => (z.left as f32, y),
+        };
+        crate::preview::hide();
+        let spec = crate::osd::Spec {
+            level,
+            muted,
+            anchor,
+            monitor: d.monitor.rect,
+            scale: d.scale(),
+            edge: d.edge(),
+            accent: look.glass.accent,
+            tint: look.glass.tint,
+            text: look.text,
+            light: look.light,
+            win11: look.win11,
+            intensity: look.glass.intensity,
+            speed: look.speed,
+        };
+        crate::osd::show(&gpu, spec);
+    }
+
+    fn show_preview(&mut self) {
+        let Some((di, x)) = self.preview_target else { return };
+        let Some(gpu) = self.gpu.clone() else { return };
+        let Some(d) = self.docks.get(di) else { return };
+        if d.hover != Some(x) || d.drag.is_some() || d.menu_open {
+            return;
+        }
+        let Some(it) = d.items.get(x).filter(|it| it.kind == Kind::App && !it.windows.is_empty()).cloned() else { return };
+        let Some((_, ax, ay)) = d.anchor.get().filter(|a| a.0 == x) else { return };
+        let look = d.tinted(&self.look(d));
+        let px = d.icon_px();
+        let icon = it.icon_key().and_then(|k| self.icons.get(&format!("{k}@{px}")));
+        let d = &self.docks[di];
+        let spec = crate::preview::Spec {
+            key: (di, x),
+            windows: it.windows.iter().map(|w| crate::preview::Win { hwnd: w.hwnd, title: w.title.clone(), minimized: w.minimized }).collect(),
+            icon,
+            anchor: (ax, ay),
+            monitor: d.monitor.rect,
+            scale: d.scale(),
+            edge: d.edge(),
+            accent: look.glass.accent,
+            tint: look.glass.tint,
+            text: look.text,
+            light: look.light,
+            win11: look.win11,
+            intensity: look.glass.intensity,
+            speed: look.speed,
+        };
+        crate::preview::show(&gpu, spec);
+        self.docks[di].preview_on = true;
+        self.redraw(di);
+    }
+
     fn dock_of(&self, hwnd: HWND) -> Option<usize> {
         self.docks.iter().position(|d| d.content == hwnd)
     }
@@ -511,7 +744,7 @@ impl App {
                 // Windows 11 : Win+N (notifications + calendrier) ; Windows 10 : Win+Alt+D.
                 if self.win11 { shell::send_keys(&[0x5B, b'N' as u16]) } else { shell::send_keys(&[0x5B, 0x12, b'D' as u16]) }
             }
-            Kind::Separator | Kind::Spacer => {}
+            Kind::Separator | Kind::Spacer | Kind::Tray => {}
             Kind::App => {
                 if middle || it.windows.is_empty() {
                     if !it.launch.is_empty() {
@@ -522,7 +755,11 @@ impl App {
                     }
                     return;
                 }
-                let fg = self.foreground;
+                // Fenêtre active lue au moment du clic : la valeur suivie par les messages de Windows
+                // peut être en retard (une appli réactivée hors du dock), et le clic réduirait alors
+                // l'appli au lieu de l'afficher.
+                let fg = windows_list::foreground().0 as isize;
+                self.foreground = fg;
                 let pos = it.windows.iter().position(|w| w.hwnd == fg);
                 match (it.windows.len(), pos) {
                     (1, Some(_)) => windows_list::minimize(it.windows[0].handle()),
@@ -700,6 +937,12 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     let handled = match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => with(|app| on_mouse_move(app, hwnd, loword(lp), hiword(lp))).map(|_| After::None),
+        WM_MOUSEWHEEL => with(|app| {
+            if let Some(i) = app.dock_of(hwnd) {
+                app.wheel(i, ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+            }
+            After::None
+        }),
         WM_MOUSELEAVE => with(|app| {
             if let Some(i) = app.dock_of(hwnd) {
                 let look = app.look(&app.docks[i]);
@@ -709,6 +952,7 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     d.hover = None;
                     d.set_cursor(None, &look);
                 }
+                app.preview_hover(i);
             }
             After::None
         }),
@@ -747,12 +991,13 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let (idx, _) = app.docks[i].hit(&look, u, v);
             if let (Some((p, _)), Some(x)) = (pressed, idx) {
                 if p == x {
-                    if app.docks[i].items.get(x).is_some_and(|it| it.kind == Kind::Settings) {
+                    let kind = app.docks[i].items.get(x).map(|it| it.kind);
+                    if matches!(kind, Some(Kind::Settings | Kind::Tray)) {
                         let mut at = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut at);
                         }
-                        return After::Quick { dock: i, at };
+                        return if kind == Some(Kind::Tray) { After::Tray { dock: i, at } } else { After::Quick { dock: i, at } };
                     }
                     app.activate_item(i, x, false, u);
                     app.redraw(i);
@@ -843,6 +1088,10 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             show_quick(dock, at);
             LRESULT(0)
         }
+        Some(After::Tray { dock, at }) => {
+            show_tray(dock, at);
+            LRESULT(0)
+        }
         Some(After::None) => LRESULT(0),
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -865,6 +1114,7 @@ fn on_mouse_move(app: &mut App, hwnd: HWND, x: i32, y: i32) {
         if d.drag.is_none() && (u - u_start).abs() > 8.0 * d.monitor.scale() {
             if let Some(pin) = d.items.get(p).and_then(|it| it.pin) {
                 d.drag = Some(Drag { item: p, pin, u });
+                crate::preview::hide();
             }
         }
         if let Some(drag) = d.drag.as_mut() {
@@ -886,6 +1136,7 @@ fn on_mouse_move(app: &mut App, hwnd: HWND, x: i32, y: i32) {
         d.set_cursor(Some((u, v)), &look);
     }
     app.redraw(i);
+    app.preview_hover(i);
 }
 
 fn file_key(p: &std::path::Path) -> String {
@@ -894,6 +1145,7 @@ fn file_key(p: &std::path::Path) -> String {
 
 fn show_menu(dock: usize, item: Option<usize>, at: POINT) {
     use crate::menu::Row;
+    crate::preview::hide();
     // Construction du menu (état emprunté brièvement), puis boucle modale sans emprunt.
     let built = with(|app| {
         let gpu = app.gpu.clone()?;
@@ -972,11 +1224,121 @@ const Q_MEDIA: usize = 205;
 const Q_ZOOM: usize = 206;
 const Q_AUTOSTART: usize = 207;
 const Q_UPDATE: usize = 208;
+const Q_WHEEL: usize = 209;
+const Q_TRAY: usize = 210;
+/// Applis de la zone de notification dans le menu du bouton ⌃.
+const TRAY_BASE: usize = 500;
 const ALIGNS: [prisme_core::Align; 3] = [prisme_core::Align::Left, prisme_core::Align::Center, prisme_core::Align::Right];
+
+/// Bouton ⌃ : les applis de la zone de notification ; un clic ouvre l'appli (sa fenêtre si elle
+/// en a une, sinon le programme est relancé, ce qui l'ouvre).
+fn show_tray(dock: usize, at: POINT) {
+    use crate::menu::Row;
+    crate::preview::hide();
+    let built = with(|app| {
+        let gpu = app.gpu.clone()?;
+        let look = app.look(app.docks.get(dock)?);
+        let windows = app.windows.clone();
+        // Applis du Store sans fenêtre : impossibles à relancer directement, donc pas listées.
+        let list: Vec<_> = prisme_win::notify_icons::running(32)
+            .into_iter()
+            .filter(|a| {
+                let key = a.exe.to_lowercase();
+                windows.iter().any(|w| w.exe == key) || !key.contains("\\windowsapps\\")
+            })
+            .collect();
+        let mut rows = vec![Row::Header { text: "ICÔNES CACHÉES".into(), icon: None }];
+        for (k, a) in list.iter().enumerate() {
+            let icon = a.image.as_ref().and_then(|img| gpu.bitmap(img.width, img.height, &img.pixels).ok());
+            rows.push(Row::Item { id: TRAY_BASE + k, text: a.name.clone(), glyph: '\u{E8A5}', icon, danger: false });
+        }
+        if list.is_empty() {
+            rows.push(Row::Item { id: CMD_SETTINGS, text: "Aucune appli pour l'instant".into(), glyph: '\u{E946}', icon: None, danger: false });
+        }
+        let d = &mut app.docks[dock];
+        d.menu_open = true;
+        let look = d.tinted(&look);
+        let apps: Vec<_> = list.into_iter().zip(rows.iter().skip(1)).map(|(a, r)| (a.exe, a.name, if let Row::Item { icon, .. } = r { icon.clone() } else { None })).collect();
+        Some((gpu, menu_spec(d, &look, rows, at), apps))
+    })
+    .flatten();
+    let Some((gpu, spec, apps)) = built else {
+        with(|app| {
+            if let Some(d) = app.docks.get_mut(dock) {
+                d.menu_open = false;
+            }
+        });
+        return;
+    };
+    let cmd = crate::menu::run(gpu.clone(), spec, &mut |_, _| {});
+    let right = crate::menu::last_right();
+    let picked = cmd.checked_sub(TRAY_BASE).and_then(|k| apps.get(k)).cloned();
+    // Clic droit : petit menu d'actions pour cette appli, à l'endroit du clic.
+    let action = match (&picked, right) {
+        (Some((_, name, icon)), true) => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let spec = with(|app| {
+                let look = app.look(app.docks.get(dock)?);
+                let d = &app.docks[dock];
+                let look = d.tinted(&look);
+                let rows = vec![
+                    Row::Header { text: name.clone(), icon: icon.clone() },
+                    Row::Item { id: 1, text: "Ouvrir".into(), glyph: '\u{E8A7}', icon: None, danger: false },
+                    Row::Item { id: 2, text: "Ouvrir l'emplacement du fichier".into(), glyph: '\u{E838}', icon: None, danger: false },
+                    Row::Sep,
+                    Row::Item { id: 3, text: "Forcer la fermeture".into(), glyph: '\u{E711}', icon: None, danger: true },
+                ];
+                Some(menu_spec(d, &look, rows, pt))
+            })
+            .flatten();
+            spec.map_or(0, |s| crate::menu::run(gpu, s, &mut |_, _| {}))
+        }
+        (Some(_), false) => 1,
+        _ => 0,
+    };
+    with(|app| {
+        if let Some(i) = (dock < app.docks.len()).then_some(dock) {
+            let look = app.look(&app.docks[i]);
+            let d = &mut app.docks[i];
+            d.menu_open = false;
+            d.hover = None;
+            d.set_cursor(None, &look);
+            app.redraw(i);
+        }
+        let Some((exe, name, _)) = picked else { return };
+        match action {
+            1 => {
+                let key = exe.to_lowercase();
+                match app.windows.iter().find(|w| w.exe == key) {
+                    Some(w) => windows_list::activate(w.handle()),
+                    None => {
+                        if let Err(e) = shell::open(&exe, "") {
+                            paths::log(&e);
+                        }
+                    }
+                }
+            }
+            2 => {
+                if let Err(e) = shell::reveal(&exe) {
+                    paths::log(&e);
+                }
+            }
+            3 => {
+                let n = prisme_win::notify_icons::force_quit(&exe);
+                paths::log(&format!("fermeture forcée de {name} : {n} processus"));
+            }
+            _ => {}
+        }
+    });
+}
 
 /// Bouton ⚙ : réglages rapides appliqués en direct, et accès à tous les paramètres.
 fn show_quick(dock: usize, at: POINT) {
     use crate::menu::Row;
+    crate::preview::hide();
     let built = with(|app| {
         let gpu = app.gpu.clone()?;
         let look = app.look(app.docks.get(dock)?);
@@ -997,6 +1359,8 @@ fn show_quick(dock: usize, at: POINT) {
             t(Q_ZOOM, "Agrandissement au survol", '\u{E71E}', c.dock.magnification > 1.0),
             t(Q_CLOCK, "Horloge", '\u{E823}', c.dock.show_clock),
             t(Q_MEDIA, "Lecteur de musique", '\u{E8D6}', c.dock.media_player),
+            t(Q_WHEEL, "Volume à la molette", '\u{E767}', c.dock.wheel_volume),
+            t(Q_TRAY, "Icônes cachées", '\u{E70E}', c.dock.tray),
             Row::Sep,
             t(Q_AUTOSTART, "Lancer au démarrage", '\u{E768}', c.general.autostart),
             t(Q_UPDATE, "Mises à jour automatiques", '\u{E895}', c.general.auto_update),
@@ -1021,6 +1385,8 @@ fn show_quick(dock: usize, at: POINT) {
                 Q_ZOOM => c.dock.magnification = if on { 1.5 } else { 1.0 },
                 Q_CLOCK => c.dock.show_clock = on,
                 Q_MEDIA => c.dock.media_player = on,
+                Q_WHEEL => c.dock.wheel_volume = on,
+                Q_TRAY => c.dock.tray = on,
                 Q_AUTOSTART => c.general.autostart = on,
                 Q_UPDATE => c.general.auto_update = on,
                 _ => return,
@@ -1106,6 +1472,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         app.zoom_ticks = app.zoom_ticks.wrapping_add(1);
                         if app.zoom_ticks % 4 == 0 {
                             app.update_floating();
+                            app.maximize_pending();
                         }
                         let mut pt = POINT::default();
                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
@@ -1113,6 +1480,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                                 let look = app.look(&app.docks[i]);
                                 app.docks[i].edge_poll(&look, pt.x, pt.y);
                             }
+                            app.poll_drop(pt);
                         }
                     }
                     TIMER_RELOAD => {
@@ -1120,6 +1488,12 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             let _ = KillTimer(Some(hwnd), TIMER_RELOAD);
                         }
                         app.reload();
+                    }
+                    TIMER_PREVIEW => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
+                        }
+                        app.show_preview();
                     }
                     TIMER_UPDATE => {
                         // Pas pendant un jeu ou une vidéo en plein écran : on repasse dans 10 min.

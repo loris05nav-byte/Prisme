@@ -223,6 +223,10 @@ pub struct DockSettings {
     pub import_windows_pins: bool,
     /// Agrandit automatiquement chaque nouvelle fenêtre d'application.
     pub maximize_apps: bool,
+    /// Molette sur la barre : monte ou baisse le volume de l'appareil.
+    pub wheel_volume: bool,
+    /// Bouton ⌃ : les applis de la zone de notification (Discord, OneDrive…) dans un menu du thème.
+    pub tray: bool,
     /// Lecteur de musique dans la barre (média en cours de Windows).
     pub media_player: bool,
     /// Titre et artiste à côté de la pochette.
@@ -268,6 +272,8 @@ impl Default for DockSettings {
             float_autohide: true,
             import_windows_pins: true,
             maximize_apps: false,
+            wheel_volume: true,
+            tray: false,
             media_player: true,
             media_title: true,
             media_source: true,

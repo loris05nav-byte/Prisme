@@ -103,6 +103,7 @@ struct State {
 
 thread_local! {
     static MENU: RefCell<Option<State>> = const { RefCell::new(None) };
+    static RIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn ease_out(t: f32, pow: i32) -> f32 {
@@ -486,7 +487,13 @@ fn is_button_down(msg: u32) -> bool {
 }
 
 /// Affiche le menu et attend un choix. Renvoie l'identifiant choisi, ou 0 si le menu est fermé.
+/// Le choix du dernier menu s'est fait au clic droit.
+pub fn last_right() -> bool {
+    RIGHT.with(|r| r.get())
+}
+
 pub fn run(gpu: Gpu, spec: Spec, act: &mut dyn FnMut(usize, usize)) -> usize {
+    RIGHT.with(|r| r.set(false));
     if spec.rows.iter().all(|r| !clickable(r)) {
         return 0;
     }
@@ -736,6 +743,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (x, y) = client_xy(lp);
                 let h = s.row_at(x, y);
+                RIGHT.with(|r| r.set(msg == WM_RBUTTONUP));
                 if h.is_some() {
                     s.set_hover(h);
                     s.choose();
