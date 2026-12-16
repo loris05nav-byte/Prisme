@@ -15,7 +15,9 @@
    SQLite dans le dock. La configuration est un fichier TOML lisible.
 4. **Sécurité de la barre Windows d'abord.** Voir [RECUPERATION.md](RECUPERATION.md).
 5. **Aucune intrusion.** Pas d'injection, pas de hook global dans d'autres processus, pas de lecture
-   de mémoire d'autres programmes, pas de droits administrateur.
+   de mémoire d'autres programmes, pas de droits administrateur. Win+A passe par un crochet clavier
+   bas niveau qui s'exécute dans Prisme : il ne retient que cette combinaison et se désactive
+   (`quick_panel`).
 
 ## Découpage
 

@@ -111,6 +111,10 @@ impl<'a> Painter<'a> {
         unsafe { self.rt().DrawRoundedRectangle(&rr(r, radius), self.solid(c), width, None) }
     }
 
+    pub fn stroke_rr_with(&self, r: RectF, radius: f32, brush: &ID2D1Brush, width: f32) {
+        unsafe { self.rt().DrawRoundedRectangle(&rr(r, radius), brush, width, None) }
+    }
+
     pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: Rgba) {
         let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry };
         unsafe { self.rt().FillEllipse(&e, self.solid(c)) }
@@ -256,6 +260,13 @@ impl<'a> Painter<'a> {
             self.stroke_rr(r.inflate(-inner), radius - inner, BLACK.with_alpha(if s.light_theme { 0.06 } else { 0.16 }), 1.0);
         }
         Ok(())
+    }
+
+    /// Partie `src` (pixels de l'image) dessinée dans `r`.
+    pub fn bitmap_part(&self, bmp: &ID2D1Bitmap1, r: RectF, src: RectF, opacity: f32) {
+        unsafe {
+            self.gpu.dc.DrawBitmap(bmp, Some(&r.d2d()), opacity, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src.d2d()), None);
+        }
     }
 
     pub fn bitmap(&self, bmp: &ID2D1Bitmap1, r: RectF, opacity: f32) {

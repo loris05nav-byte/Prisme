@@ -17,6 +17,8 @@ use windows::core::w;
 use windows_numerics::Matrix3x2;
 
 pub struct Spec {
+    /// Icône de l'appli dont on règle le volume (sinon : volume général, haut-parleur).
+    pub icon: Option<ID2D1Bitmap1>,
     pub level: f32,
     pub muted: bool,
     /// Milieu du bord de la barre, sous la souris (écran).
@@ -291,7 +293,17 @@ impl State {
             '\u{E995}'
         };
         let icon = RectF::new(r.x + 14.0 * s, r.y, 30.0 * s, r.h);
-        p.text(&glyph.to_string(), &self.glyph_font, icon, spec.text.with_alpha(if muted { 0.55 } else { 0.95 }));
+        match spec.icon.as_ref() {
+            Some(b) => {
+                let is = 22.0 * s;
+                let (ix, iy) = icon.center();
+                if !muted {
+                    p.glow(ix, iy, is * 0.9, accent.with_alpha(0.35))?;
+                }
+                p.bitmap(b, RectF::new(ix - is / 2.0, iy - is / 2.0, is, is), if muted { 0.5 } else { 1.0 });
+            }
+            None => p.text(&glyph.to_string(), &self.glyph_font, icon, spec.text.with_alpha(if muted { 0.55 } else { 0.95 })),
+        }
 
         // Jauge néon : piste graduée, remplissage dégradé, tête lumineuse.
         let tx = icon.x + icon.w + 10.0 * s;

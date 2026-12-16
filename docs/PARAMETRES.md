@@ -66,7 +66,14 @@ Thèmes intégrés : Nuit prismatique (défaut), Givre (clair), Aurore, Graphite
 | `float_margin` / `float_radius` / `float_opacity` | 0 – 60 / 0 – 40 / 0 – 1 | Écart au bord, arrondi et opacité en mode flottant. |
 | `maximize_apps` | booléen | Chaque nouvelle fenêtre d'application s'ouvre agrandie. |
 | `tray` | booléen | Bouton ⌃ dans la barre : les applis de la zone de notification dans un menu du thème ; un clic ouvre l'appli (pas de clic droit). |
+| `status_icons` | booléen | Icônes réseau, volume et batterie dans la barre ; un clic ouvre le centre de contrôle (activé par défaut). |
+| `quick_panel` | booléen | Win+A ouvre le centre de contrôle du thème (sinon, celui de Windows). Un crochet clavier, dans Prisme seulement, intercepte cette seule combinaison ; désactivé, il est retiré. |
 | `wheel_volume` | booléen | Molette sur la barre : monte ou baisse le volume de l'appareil (activé par défaut). |
+| `app_volume` | booléen | Molette sur l'icône d'une appli qui joue du son : seulement le volume de cette appli (activé par défaut). |
+| `calendar` | booléen | Clic sur l'horloge : calendrier du thème (sinon, le panneau de Windows). |
+| `audio_glow` | booléen | Le halo de la pochette bat au rythme du son pendant la lecture. |
+| `appear` | booléen | Une nouvelle fenêtre d'appli est révélée par un faisceau lumineux qui la balaie depuis le dock. |
+| `genie` | booléen | Réduire ou rouvrir une appli depuis le dock : la fenêtre est aspirée dans son icône, ou en jaillit. |
 | `media_player` | booléen | Lecteur de musique dans la barre quand une appli joue un média : pochette, logo de l'appli, ⏮ ⏯ ⏭ et répétition. |
 | `media_title` / `media_source` | booléens | Titre, artiste et progression ; petit logo de l'appli sous la pochette. |
 | `media_width` | 60 – 320 | Largeur de la zone titre/artiste (px). |

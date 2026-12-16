@@ -8,6 +8,7 @@ use crate::items::{self, Kind};
 use prisme_core::{Config, Edge, FloatWhen, PinnedApp, TaskbarMode, Visibility, store::Store};
 use prisme_render::{Gpu, IconCache};
 use prisme_win::media::{Command as MediaCmd, Media};
+use prisme_win::quick::{Command, Net, Quick, Status};
 use prisme_win::{appbar, autostart, fullscreen, monitors, paths, process, shell, taskbar, update, windows_list};
 use std::{
     cell::RefCell,
@@ -33,6 +34,10 @@ pub const WM_APP_TASKBAR_RESTORED: u32 = WM_APP + 3;
 pub const WM_APP_QUIT: u32 = WM_APP + 4;
 /// Le média en cours a changé (thread du lecteur de musique).
 pub const WM_APP_MEDIA: u32 = WM_APP + 5;
+/// Réseau, batterie ou volume ont changé.
+const WM_APP_STATUS: u32 = WM_APP + 6;
+/// Win+A.
+const WM_APP_WIN_A: u32 = WM_APP + 7;
 
 const TIMER_REFRESH: usize = 10;
 const TIMER_CLOCK: usize = 11;
@@ -44,6 +49,13 @@ const TIMER_DISPLAY: usize = 13;
 const TIMER_UPDATE: usize = 15;
 /// Survol prolongé d'une icône avant l'aperçu des fenêtres.
 const TIMER_PREVIEW: usize = 16;
+/// Halo du lecteur au rythme du son (~30 images/s pendant la lecture).
+const TIMER_BEAT: usize = 17;
+/// Suite de l'effet aspirateur d'une fenêtre réduite par son propre bouton « – ».
+const TIMER_SUCK: usize = 18;
+/// Remplace le panneau rapide de Windows par celui du thème.
+const TIMER_SWAP: usize = 19;
+const WINDOWS_PANEL: &str = "ControlCenterWindow";
 const PREVIEW_DELAY: u32 = 550;
 /// Survol pendant un glisser-déposer avant d'amener l'appli au premier plan (comme Windows).
 const DROP_DELAY: f32 = 0.55;
@@ -57,6 +69,8 @@ const CMD_SETTINGS: usize = 50;
 const CMD_TASKMGR: usize = 51;
 const CMD_RESTORE_TASKBAR: usize = 52;
 const CMD_QUIT: usize = 53;
+const CMD_DATETIME: usize = 54;
+const CMD_NOTIFS: usize = 55;
 const CMD_WINDOW: usize = 100;
 
 pub struct App {
@@ -76,13 +90,25 @@ pub struct App {
     resolved: HashMap<String, String>,
     /// Fenêtres déjà vues (`None` avant la première liste).
     seen_windows: Option<HashSet<isize>>,
+    sucking: Option<crate::genie::Suck>,
+    /// Dernière fenêtre aspirée depuis un clic sur le dock : Windows en reparle ensuite.
+    dock_sucked: Option<(isize, std::time::Instant)>,
     /// Nouvelles fenêtres à agrandir une fois l'appli démarrée : (fenêtre, apparue à).
     pending_max: Vec<(isize, std::time::Instant)>,
     /// Molette fine (pavé tactile) cumulée jusqu'à un cran.
     wheel_acc: i32,
+    beat_on: bool,
     zoom_ticks: u32,
     guardian: Option<std::process::Child>,
     media: Media,
+    /// Wi-Fi, Bluetooth, batterie… (thread à part).
+    quick: Quick,
+    /// Interception de Win+A, si le réglage est actif.
+    win_a: Option<prisme_win::hotkey::WinA>,
+    /// Prisme vient d'ouvrir lui-même la liste Wi-Fi, qui s'affiche dans le panneau de Windows.
+    windows_panel: Option<std::time::Instant>,
+    /// 0 : attend le relâchement de Win ; ensuite, essais depuis la fermeture demandée.
+    swap_ticks: u32,
     /// Icône de l'appli qui joue un média (`None` : rien ne joue, pas de lecteur).
     media_icon: Option<String>,
     /// (dock, élément) dont l'aperçu est demandé ou affiché.
@@ -101,6 +127,15 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+/// Fichiers déposés sur un dock (cible de glisser-déposer OLE, coordonnées client).
+pub fn dropped(hwnd: HWND, files: Vec<String>, x: i32, y: i32) {
+    with(|app| {
+        if let Some(i) = app.dock_of(hwnd) {
+            app.handle_drop(i, files, x, y);
+        }
+    });
+}
+
 /// Action à exécuter une fois l'état relâché (menus modaux, boucles de messages imbriquées).
 enum After {
     None,
@@ -109,6 +144,10 @@ enum After {
     Tray { dock: usize, at: POINT },
     /// Réglages rapides du bouton ⚙.
     Quick { dock: usize, at: POINT },
+    /// Panneau rapide (Wi-Fi, Bluetooth, volume…).
+    Panel { dock: usize, at: POINT },
+    /// Calendrier de l'horloge.
+    Calendar { dock: usize, at: POINT },
 }
 
 fn instance() -> windows::Win32::Foundation::HINSTANCE {
@@ -141,6 +180,27 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     unsafe {
         let _ = RegisterShellHookWindow(host);
+        // Réduction d'une fenêtre par son propre bouton « – » : événement d'accessibilité,
+        // reçu ici même (hors des autres processus, rien n'y est injecté).
+        let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZESTART,
+            None,
+            Some(on_minimize),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        // Filet pour Win+A (voir `on_foreground`).
+        let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
     }
     if let Some(w) = warning {
         paths::log(&w);
@@ -165,11 +225,18 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
         taskbar_created_msg,
         resolved: HashMap::new(),
         seen_windows: None,
+        sucking: None,
+        dock_sucked: None,
         pending_max: Vec::new(),
         wheel_acc: 0,
+        beat_on: false,
         zoom_ticks: 0,
         guardian: None,
         media: Media::start(host, WM_APP_MEDIA),
+        quick: Quick::start(host, WM_APP_STATUS),
+        win_a: None,
+        windows_panel: None,
+        swap_ticks: 0,
         media_icon: None,
         preview_target: None,
         drop_hover: None,
@@ -177,6 +244,7 @@ pub fn init(store: Store, config: Config, warning: Option<String>) -> windows::c
     APP.with(|a| *a.borrow_mut() = Some(app));
     with(|app| {
         app.apply_system_settings();
+        app.sync_win_a();
         app.refresh_windows();
         app.rebuild_docks();
         app.schedule_clock();
@@ -280,6 +348,11 @@ impl App {
     pub fn refresh_windows(&mut self) {
         self.import_windows_pins();
         self.windows = windows_list::list(self.own_pid);
+        // Effet aspirateur : l'animation de réduction de Windows est coupée, Prisme joue la sienne.
+        let quiet = self.config.dock.genie && self.docks.iter().any(|d| d.eff.animations);
+        for w in &self.windows {
+            windows_list::set_transitions(w.handle(), !quiet);
+        }
         let fg = windows_list::foreground().0 as isize;
         let fg_changed = fg != self.foreground;
         self.foreground = fg;
@@ -287,6 +360,7 @@ impl App {
         let windows = self.windows.clone();
         let media_icon = self.media_icon.clone();
         let media_now = self.media.get();
+        let status = self.quick.get();
         let mut resolve = |p: &str| self.resolve(p);
         let items = items::build(&config, &windows, media_icon.as_deref(), &mut resolve);
         let mut changed = fg_changed;
@@ -294,6 +368,7 @@ impl App {
         self.update_floating();
         for d in &mut self.docks {
             d.media = media_now.clone();
+            d.status = status.clone();
             if d.items != items {
                 d.items = items.clone();
                 changed = true;
@@ -360,7 +435,7 @@ impl App {
     fn update_floating(&mut self) {
         let d = &self.config.dock;
         let when = d.float_when;
-        let autohide = d.float_autohide && !d.reserve_space && when == FloatWhen::AppOpen;
+        let autohide = d.float_autohide && !d.reserves() && when == FloatWhen::AppOpen;
         // Bureau au premier plan (Win + D cache les fenêtres sans les réduire) : on fait comme
         // si aucune application n'était ouverte.
         let desktop = windows_list::is_desktop(windows_list::foreground());
@@ -377,6 +452,10 @@ impl App {
     }
 
     pub fn rebuild_docks(&mut self) {
+        // Les indices de dock et d'icône changent : l'aperçu et le glisser en cours ne valent plus.
+        crate::preview::hide();
+        self.preview_target = None;
+        self.drop_hover = None;
         for mut d in self.docks.drain(..) {
             d.destroy();
         }
@@ -400,11 +479,12 @@ impl App {
                 }
             };
             unsafe { DragAcceptFiles(content, true) };
+            crate::drop::register(content);
             let mut dock = Dock::new(m, eff, content, backdrop);
             let look = Look::new(&config, &dock.eff, self.win11);
             dock.init_visibility(&look);
             dock.apply_backdrop(&config);
-            if config.dock.reserve_space || config.dock.hide_on_fullscreen {
+            if config.dock.reserves() || config.dock.hide_on_fullscreen {
                 dock.appbar = appbar::register(content, WM_APP_APPBAR);
             }
             dock.refresh_area();
@@ -418,7 +498,7 @@ impl App {
         let config = self.config.clone();
         for d in &mut self.docks {
             let look = Look::new(&config, &d.eff, self.win11);
-            let want = config.dock.reserve_space && config.dock.visibility == Visibility::Always && d.appbar;
+            let want = config.dock.reserves() && config.dock.visibility == Visibility::Always && d.appbar;
             if want {
                 let t = d.reserve_thickness(&look);
                 appbar::reserve(d.content, d.edge(), d.monitor.rect, t);
@@ -487,8 +567,106 @@ impl App {
         if old.general != self.config.general {
             self.apply_system_settings();
         }
+        self.sync_win_a();
         self.rebuild_docks();
         self.schedule_clock();
+        self.beat_on = false; // docks neufs : le minuteur est relancé si besoin
+        self.sync_beat();
+    }
+
+    /// Barre de l'écran où se trouve la souris, et l'extrémité d'où le panneau s'ouvre.
+    fn panel_anchor(&self) -> Option<(usize, POINT)> {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let on = |d: &Dock| {
+            let m = d.monitor.rect;
+            pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom
+        };
+        let i = self.docks.iter().position(on).unwrap_or(0);
+        let d = self.docks.get(i)?;
+        let (m, t) = (d.monitor.rect, (64.0 * d.scale()) as i32);
+        Some((i, match d.edge() {
+            Edge::Bottom => POINT { x: m.right, y: m.bottom - t },
+            Edge::Top => POINT { x: m.right, y: m.top + t },
+            Edge::Left => POINT { x: m.left + t, y: m.bottom },
+            Edge::Right => POINT { x: m.right - t, y: m.bottom },
+        }))
+    }
+
+    /// Referme le panneau de Windows, attend qu'il ait rendu le focus, puis ouvre celui du thème.
+    fn swap_panel(&mut self) {
+        let stop = || unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_SWAP);
+        };
+        let gone = windows_list::class_name(unsafe { GetForegroundWindow() }) != WINDOWS_PANEL;
+        if self.swap_ticks == 0 {
+            let win = [0x5B, 0x5C].iter().any(|&k| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(k) } < 0);
+            if gone {
+                stop();
+            } else if !win && !crate::menu::is_open() {
+                shell::send_keys(&[0x1B]);
+                self.swap_ticks = 1;
+            }
+            return;
+        }
+        self.swap_ticks += 1;
+        if gone || self.swap_ticks > 40 {
+            stop();
+            if gone && !crate::menu::is_open() {
+                unsafe {
+                    let _ = PostMessageW(Some(self.host), WM_APP_WIN_A, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    /// Pose ou retire l'interception de Win+A selon le réglage.
+    fn sync_win_a(&mut self) {
+        if !self.config.dock.quick_panel {
+            self.win_a = None;
+        } else if self.win_a.is_none() {
+            self.win_a = prisme_win::hotkey::WinA::start(self.host, WM_APP_WIN_A);
+            if self.win_a.is_none() {
+                paths::log("Win+A : interception refusée par Windows, son panneau reste utilisé");
+            }
+        }
+    }
+
+    /// Lance ou arrête le minuteur du halo : seulement pendant la lecture, si l'option est active.
+    fn sync_beat(&mut self) {
+        let on = self.config.dock.audio_glow && self.config.dock.media_player && self.media.get().is_some_and(|m| m.playing);
+        if on == self.beat_on {
+            return;
+        }
+        self.beat_on = on;
+        unsafe {
+            if on {
+                SetTimer(Some(self.host), TIMER_BEAT, 33, None);
+            } else {
+                let _ = KillTimer(Some(self.host), TIMER_BEAT);
+            }
+        }
+        if !on {
+            for d in &mut self.docks {
+                d.beat = 0.0;
+            }
+            self.redraw_all();
+        }
+    }
+
+    fn on_beat(&mut self) {
+        let peak = prisme_win::volume::peak().unwrap_or(0.0);
+        for i in 0..self.docks.len() {
+            let d = &mut self.docks[i];
+            if d.fullscreen || d.is_hidden() || !d.items.iter().any(|it| it.kind == Kind::Media) {
+                continue;
+            }
+            if d.sample_beat(peak) {
+                self.redraw(i);
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -533,12 +711,9 @@ impl App {
     /// donne pas la souris au dock, on suit donc le curseur. Après un court survol d'une icône,
     /// l'appli passe au premier plan pour y déposer ; plusieurs fenêtres : l'aperçu s'ouvre.
     fn poll_drop(&mut self, pt: POINT) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-        let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
-        let held = unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0;
-        // Bouton tenu sans clic commencé sur le dock : quelque chose est glissé depuis ailleurs.
-        let external = held && self.docks.iter().all(|d| d.press.is_none() && d.drag.is_none() && !d.menu_open);
+        // Vrai glisser-déposer de Windows (fichier, image, lien…) au-dessus du dock : pas un simple
+        // bouton tenu (fenêtre déplacée par son titre, sélection de texte).
+        let external = crate::drop::active() && self.docks.iter().all(|d| d.press.is_none() && d.drag.is_none() && !d.menu_open);
         let over = if external {
             self.docks.iter().position(|d| {
                 let w = d.zone();
@@ -613,7 +788,29 @@ impl App {
             return;
         }
         self.wheel_acc -= notches * 120;
-        let Some((level, muted)) = prisme_win::volume::step(notches as f32 * 0.02) else { return };
+        let delta = notches as f32 * 0.02;
+        let Some(d) = self.docks.get(di) else { return };
+        // Sur l'icône d'une appli qui joue du son : le volume de cette appli seulement.
+        let app = d.hover.and_then(|h| d.items.get(h)).filter(|it| self.config.dock.app_volume && it.kind == Kind::App && !it.windows.is_empty());
+        let per_app = app.and_then(|it| {
+            let mut exes: Vec<String> = it.windows.iter().map(|w| w.exe.clone()).collect();
+            if it.launch.to_lowercase().ends_with(".exe") {
+                exes.push(it.launch.clone());
+            }
+            exes.dedup();
+            prisme_win::volume::app_step(&exes, delta).map(|v| (v, it.icon_key()))
+        });
+        let (level, muted, icon) = match per_app {
+            Some(((level, muted), key)) => {
+                let px = d.icon_px();
+                (level, muted, key.and_then(|k| self.icons.get(&format!("{k}@{px}"))))
+            }
+            None => {
+                let Some((level, muted)) = prisme_win::volume::step(delta) else { return };
+                self.quick.send(Command::Refresh);
+                (level, muted, None)
+            }
+        };
         let Some(gpu) = self.gpu.clone() else { return };
         let Some(d) = self.docks.get(di) else { return };
         let look = d.tinted(&self.look(d));
@@ -631,6 +828,7 @@ impl App {
         };
         crate::preview::hide();
         let spec = crate::osd::Spec {
+            icon,
             level,
             muted,
             anchor,
@@ -690,6 +888,7 @@ impl App {
 
     /// Le média en cours a changé : nouveau lecteur, nouvelle appli ou simple mise à jour.
     fn on_media(&mut self) {
+        self.sync_beat();
         let info = self.media.get();
         let icon = info.as_ref().map(|m| match self.source_window(&m.source) {
             Some(w) => w.exe.clone(),
@@ -744,7 +943,7 @@ impl App {
                 // Windows 11 : Win+N (notifications + calendrier) ; Windows 10 : Win+Alt+D.
                 if self.win11 { shell::send_keys(&[0x5B, b'N' as u16]) } else { shell::send_keys(&[0x5B, 0x12, b'D' as u16]) }
             }
-            Kind::Separator | Kind::Spacer | Kind::Tray => {}
+            Kind::Separator | Kind::Spacer | Kind::Tray | Kind::Status => {}
             Kind::App => {
                 if middle || it.windows.is_empty() {
                     if !it.launch.is_empty() {
@@ -760,13 +959,94 @@ impl App {
                 // l'appli au lieu de l'afficher.
                 let fg = windows_list::foreground().0 as isize;
                 self.foreground = fg;
-                let pos = it.windows.iter().position(|w| w.hwnd == fg);
+                // Une fenêtre réduite peut rester « au premier plan » : elle n'est pas affichée,
+                // le clic doit la rouvrir et non la réduire encore.
+                let pos = it.windows.iter().position(|w| w.hwnd == fg && !windows_list::is_minimized(w.handle()));
                 match (it.windows.len(), pos) {
-                    (1, Some(_)) => windows_list::minimize(it.windows[0].handle()),
-                    (_, Some(p)) => windows_list::activate(it.windows[(p + 1) % it.windows.len()].handle()),
-                    (_, None) => windows_list::activate(it.windows[0].handle()),
+                    (1, Some(_)) => {
+                        let h = it.windows[0].handle();
+                        if !self.genie(di, idx, h, false) {
+                            windows_list::minimize(h);
+                        }
+                    }
+                    (n, p) => {
+                        let h = it.windows[p.map_or(0, |p| (p + 1) % n)].handle();
+                        if !self.genie(di, idx, h, true) {
+                            windows_list::activate(h);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Effet d'apparition d'une nouvelle fenêtre d'appli (pas de celles ouvertes avant Prisme).
+    fn appear(&mut self, hwnd: HWND) {
+        let new = self.seen_windows.as_ref().is_some_and(|s| !s.contains(&(hwnd.0 as isize)));
+        if !self.config.dock.appear || !new || !windows_list::is_taskbar_window(hwnd) || windows_list::is_minimized(hwnd) {
+            return;
+        }
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let Some(d) = self.docks.iter().find(|d| d.eff.animations && windows_list::on_monitor(hwnd, d.monitor.hmonitor())) else { return };
+        let look = d.tinted(&self.look(d));
+        let spec = crate::genie::Spec {
+            icon: prisme_render::RectF::default(),
+            edge: d.edge(),
+            monitor: d.monitor.rect,
+            speed: look.speed,
+            accent: look.glass.accent,
+            below: d.backdrop,
+        };
+        crate::genie::appear(gpu, hwnd, &spec);
+    }
+
+    /// Effet aspirateur : `false` si l'option est coupée ou impossible (l'appelant fait sans).
+    fn genie(&mut self, di: usize, idx: usize, hwnd: HWND, restore: bool) -> bool {
+        if !self.config.dock.genie || !self.docks[di].eff.animations {
+            return false;
+        }
+        // L'aperçu des fenêtres masquerait la fenêtre qui file dans l'icône.
+        crate::preview::hide_now();
+        self.preview_target = None;
+        self.docks[di].preview_on = false;
+        let (Some(spec), Some(gpu)) = (self.genie_spec(di, idx), self.gpu.as_ref()) else { return false };
+        if restore {
+            return crate::genie::restore(gpu, hwnd, &spec);
+        }
+        self.dock_sucked = Some((hwnd.0 as isize, std::time::Instant::now()));
+        crate::genie::minimize(gpu, hwnd, spec)
+    }
+
+    fn genie_spec(&self, di: usize, idx: usize) -> Option<crate::genie::Spec> {
+        let d = &self.docks[di];
+        let mut icon = d.icon_boxes.borrow().iter().find(|b| b.0 == idx)?.1;
+        // Barre cachée sous le bord : on vise l'endroit où l'icône apparaîtra.
+        let m = d.monitor.rect;
+        icon.x = icon.x.clamp(m.left as f32, (m.right as f32 - icon.w).max(m.left as f32));
+        icon.y = icon.y.clamp(m.top as f32, (m.bottom as f32 - icon.h).max(m.top as f32));
+        let look = d.tinted(&self.look(d));
+        Some(crate::genie::Spec { icon, edge: d.edge(), monitor: m, speed: look.speed, accent: look.glass.accent, below: d.backdrop })
+    }
+
+    /// Une appli s'est réduite d'elle-même (bouton « – », Win+↓) : Windows le signale juste
+    /// après. Ses animations étant coupées, elle a disparu d'un coup : on la remet
+    /// à sa place à partir de l'image que Windows en garde, puis on l'aspire.
+    fn minimizing(&mut self, host: HWND, hwnd: HWND) {
+        let ours = self.dock_sucked.take().filter(|(h, t)| *h == hwnd.0 as isize && t.elapsed().as_secs_f32() < 2.0).is_some();
+        if ours || self.sucking.is_some() || !self.config.dock.genie || !unsafe { IsIconic(hwnd) }.as_bool() {
+            return;
+        }
+        let found = self.docks.iter().enumerate().find_map(|(di, d)| {
+            let idx = d.items.iter().position(|it| it.kind == Kind::App && it.windows.iter().any(|w| w.hwnd == hwnd.0 as isize))?;
+            d.eff.animations.then_some((di, idx))
+        });
+        let Some(spec) = found.and_then(|(di, idx)| self.genie_spec(di, idx)) else { return };
+        crate::preview::hide_now();
+        self.preview_target = None;
+        let (Some(gpu), Some((full, vis))) = (self.gpu.as_ref(), windows_list::restored_frame(hwnd)) else { return };
+        self.sucking = crate::genie::grab_minimized(gpu, hwnd, spec, full, vis);
+        if self.sucking.is_some() {
+            unsafe { SetTimer(Some(host), TIMER_SUCK, 1, None) };
         }
     }
 
@@ -783,9 +1063,9 @@ impl App {
                 }
             }
             CMD_PIN => {
-                if let Some(it) = it {
+                if let Some(it) = it.filter(|i| !i.launch.is_empty()) {
                     let name = std::path::Path::new(&it.launch).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    let name = if it.windows.len() == 1 && name.is_empty() { it.name.clone() } else { pretty_name(&name) };
+                    let name = if name.is_empty() { it.name.clone() } else { pretty_name(&name) };
                     self.config.pinned.push(PinnedApp::new(&name, &it.launch));
                     self.save();
                     self.refresh_windows();
@@ -813,6 +1093,32 @@ impl App {
                 }
             }
             CMD_SETTINGS => open_settings(&self.store),
+            S_WIFI_LIST => {
+                self.windows_panel = Some(std::time::Instant::now());
+                let _ = shell::open(if self.win11 { "ms-availablenetworks:" } else { "ms-settings:network-wifi" }, "");
+            }
+            S_BLUETOOTH_LIST => {
+                let _ = shell::open("ms-settings:bluetooth", "");
+            }
+            S_ACCESS => {
+                let _ = shell::open("ms-settings:easeofaccess", "");
+            }
+            S_POWER => {
+                let _ = shell::open("ms-settings:powersleep", "");
+            }
+            S_SETTINGS => {
+                let _ = shell::open("ms-settings:", "");
+            }
+            S_OUTPUT => {
+                let _ = shell::open("ms-settings:sound", "");
+            }
+            CMD_DATETIME => {
+                let _ = shell::open("ms-settings:dateandtime", "");
+            }
+            CMD_NOTIFS => {
+                // Windows 11 : Win+N ; Windows 10 : Win+A (centre de notifications).
+                shell::send_keys(&[0x5B, if self.win11 { b'N' } else { b'A' } as u16]);
+            }
             CMD_TASKMGR => {
                 let _ = shell::open("taskmgr.exe", "");
             }
@@ -962,6 +1268,7 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let (u, v) = app.docks[i].client_to_dock(loword(lp), hiword(lp));
                 let (idx, _) = app.docks[i].hit(&look, u, v);
                 app.docks[i].press = idx.map(|x| (x, u));
+                app.docks[i].kick(); // l'icône s'enfonce
                 unsafe { SetCapture(hwnd) };
             }
             After::None
@@ -988,16 +1295,23 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 return After::None;
             }
             let pressed = app.docks[i].press.take();
+            app.docks[i].kick(); // et rebondit au relâchement
             let (idx, _) = app.docks[i].hit(&look, u, v);
             if let (Some((p, _)), Some(x)) = (pressed, idx) {
                 if p == x {
                     let kind = app.docks[i].items.get(x).map(|it| it.kind);
-                    if matches!(kind, Some(Kind::Settings | Kind::Tray)) {
+                    let calendar = kind == Some(Kind::Clock) && app.config.dock.calendar;
+                    if matches!(kind, Some(Kind::Settings | Kind::Tray | Kind::Status)) || calendar {
                         let mut at = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut at);
                         }
-                        return if kind == Some(Kind::Tray) { After::Tray { dock: i, at } } else { After::Quick { dock: i, at } };
+                        return match kind {
+                            Some(Kind::Tray) => After::Tray { dock: i, at },
+                            Some(Kind::Status) => After::Panel { dock: i, at },
+                            Some(Kind::Clock) => After::Calendar { dock: i, at },
+                            _ => After::Quick { dock: i, at },
+                        };
                     }
                     app.activate_item(i, x, false, u);
                     app.redraw(i);
@@ -1092,6 +1406,14 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             show_tray(dock, at);
             LRESULT(0)
         }
+        Some(After::Panel { dock, at }) => {
+            show_panel(dock, at);
+            LRESULT(0)
+        }
+        Some(After::Calendar { dock, at }) => {
+            show_calendar(dock, at);
+            LRESULT(0)
+        }
         Some(After::None) => LRESULT(0),
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -1107,6 +1429,11 @@ fn on_mouse_move(app: &mut App, hwnd: HWND, x: i32, y: i32) {
             let _ = TrackMouseEvent(&mut t);
         }
         d.tracking = true;
+    }
+    // Barre cachée : seul le contact avec le bord de l'écran la réveille (`edge_poll`). Sa fenêtre
+    // reste plus haute que la barre pendant qu'elle descend.
+    if look.visibility == Visibility::AutoHide && d.is_leaving() {
+        return;
     }
     let (u, v) = d.client_to_dock(x, y);
     // Glisser une icône épinglée pour la déplacer.
@@ -1131,9 +1458,6 @@ fn on_mouse_move(app: &mut App, hwnd: HWND, x: i32, y: i32) {
     } else if d.cursor.is_some() {
         d.hover = None;
         d.set_cursor(None, &look);
-    } else if look.visibility == Visibility::AutoHide && d.is_hidden() {
-        // Souris dans la bande de réveil du bord de l'écran.
-        d.set_cursor(Some((u, v)), &look);
     }
     app.redraw(i);
     app.preview_hover(i);
@@ -1212,7 +1536,116 @@ fn menu_spec(d: &Dock, look: &Look, rows: Vec<crate::menu::Row>, at: POINT) -> c
         win11: look.win11,
         intensity: look.glass.intensity,
         speed: look.speed,
+        poll: None,
     }
+}
+
+const S_WIFI: usize = 300;
+const S_BLUETOOTH: usize = 301;
+const S_AIRPLANE: usize = 302;
+const S_CAPTIONS: usize = 303;
+const S_BRIGHTNESS: usize = 304;
+const S_VOLUME: usize = 305;
+const S_MUTE: usize = 306;
+const S_ACCESS: usize = 310;
+const S_POWER: usize = 311;
+const S_WIFI_LIST: usize = 312;
+const S_BLUETOOTH_LIST: usize = 313;
+const S_OUTPUT: usize = 314;
+const S_SETTINGS: usize = 315;
+
+/// Lignes du panneau rapide, d'après l'état de Windows.
+fn panel_rows(s: &Status, english: bool) -> Vec<crate::menu::Row> {
+    use crate::menu::{Row, Tile};
+    let tr = |fr: &str, en: &str| if english { en.to_string() } else { fr.to_string() };
+    let state = |v: Option<bool>| match v {
+        Some(true) => tr("Activé", "On"),
+        Some(false) => tr("Désactivé", "Off"),
+        None => tr("Indisponible", "Unavailable"),
+    };
+    let wifi_on = matches!(s.net, Net::Wifi(_)) && s.wifi == Some(true);
+    let wired = s.net == Net::Wired;
+    let air = s.airplane();
+    // Sans adaptateur, la tuile ouvre la liste de Windows au lieu de basculer.
+    let radio = |id, list, v: Option<bool>| if v.is_some() { (id, true) } else { (list, false) };
+    let (w_id, w_toggle) = radio(S_WIFI, S_WIFI_LIST, s.wifi);
+    let (b_id, b_toggle) = radio(S_BLUETOOTH, S_BLUETOOTH_LIST, s.bluetooth);
+    let tiles = vec![
+        Tile {
+            id: w_id,
+            glyph: if wired { '\u{E839}' } else if wifi_on { items::net_glyph(s.net) } else { '\u{E701}' },
+            text: if wired { "Ethernet".into() } else { "Wi-Fi".into() },
+            sub: if wifi_on || wired { s.network.clone() } else { state(s.wifi) },
+            on: s.wifi == Some(true) || wired,
+            toggle: w_toggle,
+            more: Some(S_WIFI_LIST),
+        },
+        Tile {
+            id: b_id,
+            glyph: '\u{E702}',
+            text: "Bluetooth".into(),
+            sub: match s.devices.len() {
+                0 => state(s.bluetooth),
+                1 => s.devices[0].clone(),
+                n => format!("{n} {}", tr("appareils", "devices")),
+            },
+            on: s.bluetooth == Some(true),
+            toggle: b_toggle,
+            more: Some(S_BLUETOOTH_LIST),
+        },
+        Tile { id: S_AIRPLANE, glyph: '\u{E709}', text: tr("Mode avion", "Airplane"), sub: state(Some(air)), on: air, toggle: true, more: None },
+        Tile { id: S_ACCESS, glyph: '\u{E776}', text: tr("Accessibilité", "Accessibility"), sub: tr("Options", "Options"), on: false, toggle: false, more: None },
+        Tile { id: S_POWER, glyph: '\u{E945}', text: tr("Alimentation", "Power"), sub: tr("Et batterie", "And battery"), on: false, toggle: false, more: None },
+        Tile { id: S_CAPTIONS, glyph: '\u{E7F0}', text: tr("Sous-titres", "Captions"), sub: state(Some(s.captions)), on: s.captions, toggle: true, more: None },
+    ];
+    let mut rows = vec![Row::Header { text: tr("CENTRE DE CONTRÔLE", "CONTROL CENTER"), icon: None }, Row::Tiles(tiles)];
+    if let Some(b) = s.brightness {
+        rows.push(Row::Slider { id: S_BRIGHTNESS, glyph: '\u{E706}', level: b, muted: false, mute: None, more: None });
+    }
+    if let Some((v, m)) = s.volume {
+        rows.push(Row::Slider { id: S_VOLUME, glyph: items::volume_glyph(v, m), level: v, muted: m, mute: Some(S_MUTE), more: Some(S_OUTPUT) });
+    }
+    let (text, sub) = match s.battery {
+        Some(b) => (format!("{b} %"), if s.plugged { tr("Sur secteur", "Plugged in") } else { tr("Sur batterie", "On battery") }),
+        None => (tr("Sur secteur", "Plugged in"), tr("Aucune batterie", "No battery")),
+    };
+    rows.push(Row::Footer { id: S_SETTINGS, battery: s.battery, charging: s.plugged, text, sub });
+    rows
+}
+
+/// Panneau rapide : Win+A ou clic sur les icônes d'état.
+fn show_panel(dock: usize, at: POINT) {
+    crate::preview::hide();
+    let Some(quick) = with(|app| app.quick.clone()) else { return };
+    quick.send(Command::Watch(true));
+    let built = with(|app| {
+        let gpu = app.gpu.clone()?;
+        let look = app.look(app.docks.get(dock)?);
+        let d = &mut app.docks[dock];
+        d.menu_open = true;
+        let look = d.tinted(&look);
+        let (q, english) = (quick.clone(), look.english);
+        let mut spec = menu_spec(d, &look, panel_rows(&q.get(), english), at);
+        spec.poll = Some(Box::new(move || panel_rows(&q.get(), english)));
+        Some((gpu, spec))
+    })
+    .flatten();
+    run_menu(dock, None, built, &mut |id, v| match id {
+        S_WIFI => quick.send(Command::Wifi(v != 0)),
+        S_BLUETOOTH => quick.send(Command::Bluetooth(v != 0)),
+        S_AIRPLANE => quick.send(Command::Airplane(v != 0)),
+        // Même raccourci que Windows : il ouvre et ferme les sous-titres instantanés.
+        S_CAPTIONS => shell::send_keys(&[0x5B, 0x11, b'L' as u16]),
+        S_BRIGHTNESS => quick.send(Command::Brightness(v as u8)),
+        S_VOLUME => {
+            prisme_win::volume::set(v as f32 / 100.0);
+        }
+        S_MUTE => {
+            prisme_win::volume::set_mute(v != 0);
+        }
+        _ => {}
+    });
+    quick.send(Command::Watch(false));
 }
 
 const Q_FLOAT: usize = 200;
@@ -1226,6 +1659,7 @@ const Q_AUTOSTART: usize = 207;
 const Q_UPDATE: usize = 208;
 const Q_WHEEL: usize = 209;
 const Q_TRAY: usize = 210;
+const Q_STATUS: usize = 211;
 /// Applis de la zone de notification dans le menu du bouton ⌃.
 const TRAY_BASE: usize = 500;
 const ALIGNS: [prisme_core::Align; 3] = [prisme_core::Align::Left, prisme_core::Align::Center, prisme_core::Align::Right];
@@ -1336,6 +1770,42 @@ fn show_tray(dock: usize, at: POINT) {
 }
 
 /// Bouton ⚙ : réglages rapides appliqués en direct, et accès à tous les paramètres.
+/// Clic sur l'horloge : date complète, calendrier du mois, réglages de date et notifications.
+fn show_calendar(dock: usize, at: POINT) {
+    use crate::menu::Row;
+    crate::preview::hide();
+    let built = with(|app| {
+        let gpu = app.gpu.clone()?;
+        let look = app.look(app.docks.get(dock)?);
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let (y, m, d) = (t.wYear as i32, t.wMonth as u32, t.wDay as u32);
+        let english = look.english;
+        let wd = prisme_core::date::weekday(y, m, d) as usize;
+        let title = if english {
+            const DAYS: [&str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
+            const MONTHS: [&str; 12] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
+            format!("{}, {} {d}, {y}", DAYS[wd % 7], MONTHS[(m as usize).clamp(1, 12) - 1])
+        } else {
+            const DAYS: [&str; 7] = ["DIMANCHE", "LUNDI", "MARDI", "MERCREDI", "JEUDI", "VENDREDI", "SAMEDI"];
+            const MONTHS: [&str; 12] = ["JANVIER", "FÉVRIER", "MARS", "AVRIL", "MAI", "JUIN", "JUILLET", "AOÛT", "SEPTEMBRE", "OCTOBRE", "NOVEMBRE", "DÉCEMBRE"];
+            format!("{} {d} {} {y}", DAYS[wd % 7], MONTHS[(m as usize).clamp(1, 12) - 1])
+        };
+        let rows = vec![
+            Row::Header { text: title, icon: None },
+            Row::Calendar { year: y, month: m, today: (y, m, d), english },
+            Row::Sep,
+            Row::Item { id: CMD_NOTIFS, text: if english { "Notifications".into() } else { "Centre de notifications".into() }, glyph: '\u{E91C}', icon: None, danger: false },
+            Row::Item { id: CMD_DATETIME, text: if english { "Date & time settings".into() } else { "Paramètres de date et d'heure".into() }, glyph: '\u{E787}', icon: None, danger: false },
+        ];
+        let d = &mut app.docks[dock];
+        d.menu_open = true;
+        let look = d.tinted(&look);
+        Some((gpu, menu_spec(d, &look, rows, at)))
+    })
+    .flatten();
+    run_menu(dock, None, built, &mut |_, _| {});
+}
+
 fn show_quick(dock: usize, at: POINT) {
     use crate::menu::Row;
     crate::preview::hide();
@@ -1361,6 +1831,7 @@ fn show_quick(dock: usize, at: POINT) {
             t(Q_MEDIA, "Lecteur de musique", '\u{E8D6}', c.dock.media_player),
             t(Q_WHEEL, "Volume à la molette", '\u{E767}', c.dock.wheel_volume),
             t(Q_TRAY, "Icônes cachées", '\u{E70E}', c.dock.tray),
+            t(Q_STATUS, "Wi-Fi, son et batterie", '\u{E701}', c.dock.status_icons),
             Row::Sep,
             t(Q_AUTOSTART, "Lancer au démarrage", '\u{E768}', c.general.autostart),
             t(Q_UPDATE, "Mises à jour automatiques", '\u{E895}', c.general.auto_update),
@@ -1387,6 +1858,7 @@ fn show_quick(dock: usize, at: POINT) {
                 Q_MEDIA => c.dock.media_player = on,
                 Q_WHEEL => c.dock.wheel_volume = on,
                 Q_TRAY => c.dock.tray = on,
+                Q_STATUS => c.dock.status_icons = on,
                 Q_AUTOSTART => c.general.autostart = on,
                 Q_UPDATE => c.general.auto_update = on,
                 _ => return,
@@ -1429,7 +1901,37 @@ fn run_menu(dock: usize, item: Option<usize>, built: Option<(Gpu, crate::menu::S
     });
 }
 
+unsafe extern "system" fn on_minimize(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    if id_object == OBJID_WINDOW.0 {
+        with(|app| app.minimizing(app.host, hwnd));
+    }
+}
+
+/// Quand une appli administrateur a le focus, Windows ne montre pas les touches à Prisme et ouvre
+/// son propre panneau sur Win+A : on le referme et on ouvre celui du thème.
+unsafe extern "system" fn on_foreground(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if windows_list::class_name(hwnd) != WINDOWS_PANEL {
+        return;
+    }
+    with(|app| {
+        let ours = app.windows_panel.is_some_and(|t| t.elapsed().as_secs() < 4);
+        if app.win_a.is_some() && !ours {
+            app.swap_ticks = 0;
+            unsafe { SetTimer(Some(app.host), TIMER_SWAP, 15, None) };
+        }
+    });
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_APP_WIN_A {
+        // Boucle modale : hors de tout emprunt de l'application.
+        if crate::menu::is_open() {
+            crate::menu::close();
+        } else if let Some((dock, at)) = with(|app| app.panel_anchor()).flatten() {
+            show_panel(dock, at);
+        }
+        return LRESULT(0);
+    }
     let r = with(|app| {
         if msg == app.shell_msg && app.shell_msg != 0 {
             match wp.0 as u32 {
@@ -1438,6 +1940,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.foreground = lp.0;
                     app.check_fullscreen();
                     unsafe { SetTimer(Some(hwnd), TIMER_REFRESH, 40, None) };
+                }
+                // Nouvelle fenêtre : l'effet d'apparition part tout de suite, avant la liste.
+                1 => {
+                    app.appear(HWND(lp.0 as *mut _));
+                    unsafe { SetTimer(Some(hwnd), TIMER_REFRESH, 60, None) };
                 }
                 // Création, destruction, changement de titre : liste regroupée (anti-rebond).
                 _ => unsafe {
@@ -1489,6 +1996,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         }
                         app.reload();
                     }
+                    TIMER_BEAT => app.on_beat(),
+                    TIMER_SWAP => app.swap_panel(),
+                    TIMER_SUCK => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_SUCK);
+                        }
+                        if let (Some(s), Some(gpu)) = (app.sucking.take(), app.gpu.as_ref()) {
+                            crate::genie::suck(gpu, s);
+                        }
+                    }
                     TIMER_PREVIEW => {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
@@ -1521,6 +2038,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_APP_MEDIA => {
                 app.on_media();
+                Some(0)
+            }
+            WM_APP_STATUS => {
+                let s = app.quick.get();
+                for i in 0..app.docks.len() {
+                    app.docks[i].status = s.clone();
+                    if app.config.dock.status_icons {
+                        app.redraw(i);
+                    }
+                }
                 Some(0)
             }
             WM_APP_TASKBAR_RESTORED => {

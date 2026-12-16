@@ -7,7 +7,7 @@
 
 use crate::geom::Frame;
 use crate::items::{IconSrc, Item, Kind};
-use prisme_core::{Config, Edge, Effective, Rgba, Visibility, anim::Smooth, layout};
+use prisme_core::{Config, Edge, Effective, Rgba, Visibility, anim::{Smooth, Spring}, layout};
 use prisme_render::{GlassStyle, Gpu, IconCache, Painter, RectF, Surface, text_format, text_format_leading};
 use prisme_win::{accent, accent::Backdrop, icons, media::MediaInfo, monitors::Monitor, windows_list};
 use std::time::Instant;
@@ -30,7 +30,11 @@ pub struct Fonts {
     pub media_title: IDWriteTextFormat,
     pub media_artist: IDWriteTextFormat,
     pub media_glyph: IDWriteTextFormat,
+    pub status: IDWriteTextFormat,
 }
+
+/// Place de chaque icône d'état le long de la barre.
+const STATUS_W: f32 = 24.0;
 
 /// Zones cliquables du lecteur de musique.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +68,11 @@ pub struct Dock {
     float: Smooth,
     /// Décalage animé de chaque élément le long du bord (glisser-déposer).
     shifts: Vec<Smooth>,
+    ghosts: Vec<Ghost>,
+    /// Éléments de l'image précédente (détection des arrivées et départs).
+    last_ids: Vec<String>,
+    /// Niveau du son (0..1) : le halo du lecteur bat à ce rythme.
+    pub beat: f32,
     /// Repère d'insertion du glisser : position le long du bord, apparition (0..1), horloge de pulsation.
     marker: Smooth,
     marker_on: Smooth,
@@ -71,11 +80,16 @@ pub struct Dock {
     /// Passages consécutifs de la souris loin du bord et du dock (masquage automatique).
     away: u32,
     bounces: Vec<(String, f32)>,
+    /// États animés de chaque élément, par identité (survivent aux reconstructions de la liste).
+    fx: std::collections::HashMap<String, Fx>,
     pub cursor: Option<(f32, f32)>,
     pub hover: Option<usize>,
     /// Icône d'appli survolée : (élément, milieu du bord de la barre au-dessus, écran) pour l'aperçu.
     /// Écrit pendant la peinture (qui ne prend `self` qu'en lecture).
     pub anchor: std::cell::Cell<Option<(usize, f32, f32)>>,
+    /// Icône de cette appli survolée, à l'écran : cible de l'effet aspirateur.
+    /// Icône de chaque appli à l'écran, à la dernière image : cible de l'effet aspirateur.
+    pub icon_boxes: std::cell::RefCell<Vec<(usize, RectF)>>,
     /// Un aperçu de fenêtres est affiché pour ce dock : pas de bulle de nom en plus.
     pub preview_on: bool,
     pub press: Option<(usize, f32)>,
@@ -97,8 +111,61 @@ pub struct Dock {
     pub menu_open: bool,
     /// Média en cours (lecteur de musique), fourni par l'application.
     pub media: Option<MediaInfo>,
+    /// Réseau, volume et batterie (icônes d'état), fourni par l'application.
+    pub status: prisme_win::quick::Status,
     /// Couleur de la pochette dans le verre : rouge, vert, bleu, intensité (fondu entre morceaux).
     tint: [Smooth; 4],
+}
+
+/// Animations propres à une icône.
+#[derive(Clone)]
+struct Fx {
+    /// Survol : halo, légère montée et bulle de nom.
+    hover: Spring,
+    /// Appui : l'icône s'enfonce puis rebondit.
+    press: Spring,
+    /// Apparition d'une nouvelle icône.
+    appear: Spring,
+    /// Application ouverte (points) et au premier plan (pastille).
+    open: Smooth,
+    active: Smooth,
+    /// Décalage le long du bord : une appli arrive ou part, les voisines glissent à leur place.
+    slide: Spring,
+    /// Centre au repos (sans agrandissement) à l'image précédente.
+    rest: f32,
+    /// Icône d'une appli, pour son animation de départ.
+    icon: Option<String>,
+}
+
+impl Fx {
+    fn new(appear: f32) -> Self {
+        Fx {
+            hover: Spring::new(0.0, 260.0, 20.0),
+            press: Spring::new(0.0, 520.0, 26.0),
+            appear: Spring::new(appear, 170.0, 15.0),
+            open: Smooth::new(0.0, 12.0),
+            active: Smooth::new(0.0, 14.0),
+            slide: Spring::new(0.0, 230.0, 25.0),
+            rest: f32::NAN,
+            icon: None,
+        }
+    }
+
+    fn step(&mut self, dt: f32, speed: f32) -> bool {
+        let a = self.hover.step(dt, speed);
+        let b = self.press.step(dt, speed);
+        let c = self.appear.step(dt, speed);
+        let d = self.open.step(dt, speed);
+        let e = self.slide.step(dt, speed);
+        self.active.step(dt, speed) | a | b | c | d | e
+    }
+}
+
+/// Appli qui vient de quitter le dock : elle rétrécit et s'efface à sa dernière place.
+struct Ghost {
+    icon: String,
+    u: f32,
+    t: Smooth,
 }
 
 /// Paramètres visuels communs, dérivés de la configuration.
@@ -167,7 +234,7 @@ impl Look {
             float_width: c.dock.float_width,
             // Espace réservé : la barre ne recouvre plus rien, inutile de la cacher.
             // Le masquage n'a de sens que si la barre flotte au-dessus des applications ouvertes.
-            float_autohide: c.dock.float_autohide && !c.dock.reserve_space && c.dock.float_when == prisme_core::FloatWhen::AppOpen,
+            float_autohide: c.dock.float_autohide && !c.dock.reserves() && c.dock.float_when == prisme_core::FloatWhen::AppOpen,
             float_when: c.dock.float_when,
             media_title: c.dock.media_title,
             media_source: c.dock.media_source,
@@ -191,17 +258,22 @@ impl Dock {
             surface: None,
             fonts: None,
             anchor: std::cell::Cell::new(None),
+            icon_boxes: Default::default(),
             preview_on: false,
             scale,
             influence: Smooth::new(0.0, 14.0),
             reveal: Smooth::new(1.0, 18.0),
             float: Smooth::new(0.0, 9.0),
             shifts: Vec::new(),
+            ghosts: Vec::new(),
+            last_ids: Vec::new(),
+            beat: 0.0,
             marker: Smooth::new(0.0, 22.0),
             marker_on: Smooth::new(0.0, 14.0),
             pulse_t: 0.0,
             away: 0,
             bounces: Vec::new(),
+            fx: std::collections::HashMap::new(),
             cursor: None,
             hover: None,
             press: None,
@@ -221,6 +293,7 @@ impl Dock {
             backdrop_ok: false,
             menu_open: false,
             media: None,
+            status: Default::default(),
             tint: [Smooth::new(0.0, 5.0); 4],
         }
     }
@@ -304,6 +377,7 @@ impl Dock {
                 Kind::Separator => layout::Slot::Separator,
                 Kind::Spacer => layout::Slot::Flex,
                 Kind::Clock => layout::Slot::Fixed(clock_len),
+                Kind::Status => layout::Slot::Fixed((crate::items::status_glyphs(&self.status).len() as f32 * STATUS_W + 14.0) * self.scale),
                 Kind::Media => layout::Slot::Fixed(self.media_parts(look).1),
                 _ => layout::Slot::Icon,
             })
@@ -497,6 +571,7 @@ impl Dock {
             media_title: text_format_leading(gpu, display, 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             media_artist: text_format_leading(gpu, ui, 10.5 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             media_glyph: text_format(gpu, glyphs, icon * 0.32, DWRITE_FONT_WEIGHT_NORMAL)?,
+            status: text_format(gpu, glyphs, 15.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
         });
         Ok(())
     }
@@ -603,6 +678,13 @@ impl Dock {
         for t in &mut self.tint {
             busy |= t.step(dt, speed);
         }
+        for f in self.fx.values_mut() {
+            busy |= f.step(dt, speed);
+        }
+        for g in &mut self.ghosts {
+            busy |= g.t.step(dt, speed);
+        }
+        self.ghosts.retain(|g| g.t.value > 0.02);
         for b in &mut self.bounces {
             b.1 += dt * look.speed;
         }
@@ -656,10 +738,10 @@ impl Dock {
         let on_screen = x >= m.left && x < m.right && y >= m.top && y < m.bottom;
         let at_edge = on_screen
             && match self.edge() {
-                Edge::Bottom => y >= m.bottom - 3,
-                Edge::Top => y <= m.top + 2,
-                Edge::Left => x <= m.left + 2,
-                Edge::Right => x >= m.right - 3,
+                Edge::Bottom => y >= m.bottom - 1,
+                Edge::Top => y <= m.top,
+                Edge::Left => x <= m.left,
+                Edge::Right => x >= m.right - 1,
             };
         let w = self.hit;
         let over = x >= w.left && x < w.right && y >= w.top && y < w.bottom && !self.is_hidden();
@@ -794,6 +876,13 @@ impl Dock {
         if !self.eff.animations {
             self.shifts.iter_mut().for_each(|s| s.jump(0.0));
         }
+        // Le réordonnancement est animé ici : pas de second glissement « arrivée/départ ».
+        self.last_ids = self.items.iter().map(|it| it.identity()).collect();
+        for f in self.fx.values_mut() {
+            f.slide.value = 0.0;
+            f.slide.velocity = 0.0;
+            f.rest = f32::NAN;
+        }
         self.kick();
     }
 
@@ -815,6 +904,48 @@ impl Dock {
         }
         self.tint[3].set(if goal.is_some() { look.media_tint } else { 0.0 });
         if self.tint.iter().any(|t| !t.settled()) {
+            self.kick();
+        }
+        // Cibles des animations par icône. La première image après le lancement n'anime pas l'arrivée.
+        let first = self.fx.is_empty();
+        let mut moving = false;
+        let ids: Vec<String> = self.items.iter().map(|it| it.identity()).collect();
+        // Une appli arrive ou part : chaque voisine part de son ancienne place et glisse vers
+        // la nouvelle (places au repos, l'agrandissement au survol ne compte pas).
+        let changed = ids != self.last_ids && !first && self.eff.animations;
+        let rest_l = layout::compute(&self.slots(look), &self.params(look), None, 0.0);
+        let ru0 = self.items_origin(look, rest_l.length);
+        if changed {
+            for (k, f) in &self.fx {
+                if let (false, Some(icon)) = (ids.contains(k), &f.icon) {
+                    if f.rest.is_finite() {
+                        let mut t = Smooth::new(1.0, 9.0);
+                        t.set(0.0);
+                        self.ghosts.push(Ghost { icon: icon.clone(), u: f.rest + f.slide.value, t });
+                    }
+                }
+            }
+        }
+        for (i, (it, id)) in self.items.iter().zip(&ids).enumerate() {
+            let f = self.fx.entry(id.clone()).or_insert_with(|| Fx::new(if first || !self.eff.animations { 1.0 } else { 0.0 }));
+            let rest = rest_l.items.get(i).map_or(f32::NAN, |p| ru0 + p.start + p.len / 2.0);
+            if changed && f.rest.is_finite() && rest.is_finite() {
+                f.slide.value += f.rest - rest;
+            }
+            f.rest = rest;
+            f.slide.set(0.0);
+            f.icon = if it.kind == Kind::App { it.icon_key() } else { None };
+            moving |= !f.slide.settled();
+            f.hover.set(if self.hover == Some(i) && self.drag.is_none() && self.cursor.is_some() { 1.0 } else { 0.0 });
+            f.press.set(if self.press.is_some_and(|(p, _)| p == i) && self.drag.is_none() { 1.0 } else { 0.0 });
+            f.appear.set(1.0);
+            f.open.set(if it.windows.is_empty() { 0.0 } else { 1.0 });
+            f.active.set(if it.windows.iter().any(|w| w.hwnd == foreground) { 1.0 } else { 0.0 });
+            moving |= !(f.hover.settled() && f.press.settled() && f.appear.settled() && f.open.settled() && f.active.settled());
+        }
+        self.fx.retain(|k, _| ids.contains(k));
+        self.last_ids = ids;
+        if moving || !self.ghosts.is_empty() {
             self.kick();
         }
         let tinted = self.tinted(look);
@@ -898,7 +1029,7 @@ impl Dock {
 
         let mut surface = self.surface.take().unwrap();
         surface.begin(gpu)?;
-        let r = self.paint(gpu, cache, look, foreground, &l, bar, bar_v0, bu0, radius, win, (w, h), &to_client);
+        let r = self.paint(gpu, cache, look, &l, bar, bar_v0, bu0, radius, win, (w, h), &to_client);
         let end = surface.end(gpu);
         self.surface = Some(surface);
         r.and(end)
@@ -910,7 +1041,6 @@ impl Dock {
         gpu: &Gpu,
         cache: &mut IconCache,
         look: &Look,
-        foreground: isize,
         l: &layout::Layout,
         bar: RectF,
         bar_v0: f32,
@@ -946,7 +1076,7 @@ impl Dock {
                 let uc = bu0 + pl.start + pl.len / 2.0;
                 let (cx, cy) = to_client(uc, bar_v0, uc, bar_v0 + l.thickness).center();
                 p.push_clip_rr(bar, radius)?;
-                p.glow(cx, cy, pl.len * 1.4, c.with_alpha(0.55 * k))?;
+                p.glow(cx, cy, pl.len * (1.4 + 0.5 * self.beat), c.with_alpha((0.55 + 0.3 * self.beat) * k))?;
                 p.pop_clip();
             }
         }
@@ -956,10 +1086,13 @@ impl Dock {
         let px = self.icon_px();
         let pad = look.padding * s;
         let icon_base = self.eff.icon_size * s;
-        let mut label: Option<(String, f32, f32)> = None; // texte, centre u, sommet v de l'icône
+        let mut label: Option<(String, f32, f32, f32)> = None; // texte, centre u, sommet v de l'icône, apparition
         let mut anchor = None;
+        let mut icon_boxes = Vec::new();
         for (i, (it, pl)) in self.items.iter().zip(&l.items).enumerate() {
-            let uc = bu0 + pl.start + pl.len / 2.0 + self.shift(i);
+            let fx = self.fx.get(&it.identity());
+            let slide = fx.map_or(0.0, |f| f.slide.value);
+            let uc = bu0 + pl.start + pl.len / 2.0 + self.shift(i) + slide;
             let hovered = self.hover == Some(i) && self.drag.is_none();
             match it.kind {
                 Kind::Spacer => {}
@@ -968,9 +1101,10 @@ impl Dock {
                     p.fill_rr(r, 0.0, look.text.with_alpha(0.22));
                 }
                 Kind::Clock => {
-                    let r = to_client(bu0 + pl.start, bar_v0, bu0 + pl.start + pl.len, bar_v0 + l.thickness);
-                    if hovered {
-                        p.fill_rr(r.inflate(-2.0 * s), 10.0 * s, look.text.with_alpha(0.08));
+                    let r = to_client(bu0 + pl.start + slide, bar_v0, bu0 + pl.start + pl.len + slide, bar_v0 + l.thickness);
+                    let hv = fx.map_or(0.0, |f| f.hover.value.clamp(0.0, 1.0));
+                    if hv > 0.01 {
+                        p.fill_rr(r.inflate(-2.0 * s), 10.0 * s, look.text.with_alpha(0.08 * hv));
                     }
                     let (time, date) = clock_text(look);
                     if self.edge().is_vertical() {
@@ -980,43 +1114,63 @@ impl Dock {
                         p.text(&time, &fonts.clock, RectF::new(r.x, r.y + half * 0.28, r.w, half * 0.95), look.text);
                         p.text(&date, &fonts.date, RectF::new(r.x, r.y + half * 1.05, r.w, half * 0.75), look.text.with_alpha(0.75));
                     }
-                    if hovered {
-                        label = Some((it.name.clone(), uc, bar_v0 + l.thickness - pad));
+                    if hv > 0.05 {
+                        label = Some((it.name.clone(), uc, bar_v0 + l.thickness - pad, hv));
+                    }
+                }
+                Kind::Status => {
+                    let (a, b) = (bu0 + pl.start + self.shift(i) + slide, pl.len);
+                    let hv = fx.map_or(0.0, |f| f.hover.value.clamp(0.0, 1.0));
+                    let r = to_client(a, bar_v0, a + b, bar_v0 + l.thickness);
+                    p.fill_rr(r.inflate(-3.0 * s), 12.0 * s, look.text.with_alpha(0.05 + 0.08 * hv));
+                    if hv > 0.01 {
+                        p.stroke_rr(r.inflate(-3.5 * s), 11.5 * s, look.glass.accent.with_alpha(0.65 * hv), 1.0 * s);
+                    }
+                    let glyphs = crate::items::status_glyphs(&self.status);
+                    for (k, g) in glyphs.iter().enumerate() {
+                        // Barre verticale : `to_client` inverse l'axe, l'ordre de lecture est gardé.
+                        let u = a + (7.0 + k as f32 * STATUS_W) * s;
+                        let r = to_client(u, bar_v0, u + STATUS_W * s, bar_v0 + l.thickness);
+                        p.text(&g.to_string(), &fonts.status, r, look.text.with_alpha(0.9 + 0.1 * hv));
+                    }
+                    if hv > 0.05 {
+                        label = Some((it.name.clone(), uc, bar_v0 + l.thickness - pad, hv));
                     }
                 }
                 Kind::Media => {
-                    let start = bu0 + pl.start + self.shift(i);
+                    let start = bu0 + pl.start + self.shift(i) + slide;
                     let part = self.cursor.filter(|_| hovered).and_then(|(u, _)| {
                         self.media_parts(look).0.into_iter().find(|&(_, a, b)| u - start >= a - 3.0 && u - start <= b + 3.0).map(|(p, _, _)| p)
                     });
                     self.paint_media(&p, gpu, cache, look, fonts, start, pl.len, bar_v0, l.thickness, part, to_client)?;
                 }
                 Kind::Start | Kind::Settings | Kind::Tray | Kind::App => {
-                    let size = icon_base * pl.scale;
+                    let (hv, pr, ap) = fx.map_or((0.0, 0.0, 1.0), |f| (f.hover.value, f.press.value, f.appear.value));
+                    let hv_c = hv.clamp(0.0, 1.0);
+                    // Arrivée en fondu et en grossissant, appui qui enfonce l'icône, rebond du ressort.
+                    let size = icon_base * pl.scale * (0.5 + 0.5 * ap.max(0.0)) * (1.0 - 0.13 * pr);
                     let bounce = self.bounces.iter().find(|(k, _)| *k == it.identity()).map(|(_, t)| {
-                        let decay = 1.0 - t / 0.9;
-                        (t * std::f32::consts::PI * 3.0 / 0.9).sin().abs() * icon_base * 0.32 * decay
+                        // Petits sauts amortis au lancement d'une appli.
+                        let k = t / 0.9;
+                        (k * std::f32::consts::PI * 2.0).sin().abs() * icon_base * 0.30 * (1.0 - k) * (1.0 - k)
                     });
-                    // Centrée dans l'épaisseur de la barre : l'agrandissement reste à l'intérieur.
-                    let v0 = bar_v0 + (l.thickness - size) / 2.0 + bounce.unwrap_or(0.0);
+                    // Centrée dans l'épaisseur de la barre ; le survol la soulève d'un rien.
+                    let v0 = bar_v0 + (l.thickness - size) / 2.0 + bounce.unwrap_or(0.0) + hv * 2.0 * s;
                     let dragging = self.drag.as_ref().is_some_and(|d| d.item == i);
                     let r = to_client(uc - size / 2.0, v0, uc + size / 2.0, v0 + size);
-                    let alpha = if dragging { 0.35 } else { 1.0 };
-                    if hovered && self.eff.highlights {
+                    let alpha = if dragging { 0.35 } else { 1.0 } * ap.clamp(0.0, 1.0);
+                    if hv_c > 0.01 && self.eff.highlights {
                         let (cx, cy) = r.center();
-                        if let Ok(glow) = p.radial(cx, cy, size * 0.75, size * 0.75, &[(0.0, look.glass.accent.with_alpha(0.28)), (1.0, look.glass.accent.with_alpha(0.0))]) {
-                            unsafe { gpu.dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: cx, Y: cy }, radiusX: size * 0.75, radiusY: size * 0.75 }, &glow) };
+                        let rad = size * (0.55 + 0.25 * hv_c);
+                        if let Ok(glow) = p.radial(cx, cy, rad, rad, &[(0.0, look.glass.accent.with_alpha(0.30 * hv_c)), (1.0, look.glass.accent.with_alpha(0.0))]) {
+                            unsafe { gpu.dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: cx, Y: cy }, radiusX: rad, radiusY: rad }, &glow) };
                         }
                     }
                     match it.kind {
                         Kind::Start => draw_start(&p, r, look)?,
-                        Kind::Settings => {
-                            p.fill_rr(r.inflate(-size * 0.08), size * 0.28, look.text.with_alpha(if hovered { 0.14 } else { 0.08 }));
-                            p.text("\u{E713}", &fonts.glyph, r, look.text);
-                        }
-                        Kind::Tray => {
-                            p.fill_rr(r.inflate(-size * 0.08), size * 0.28, look.text.with_alpha(if hovered { 0.14 } else { 0.08 }));
-                            p.text("\u{E70E}", &fonts.glyph, r, look.text);
+                        Kind::Settings | Kind::Tray => {
+                            p.fill_rr(r.inflate(-size * 0.08), size * 0.28, look.text.with_alpha(0.08 + 0.07 * hv_c));
+                            p.text(if it.kind == Kind::Tray { "\u{E70E}" } else { "\u{E713}" }, &fonts.glyph, r, look.text.with_alpha(alpha));
                         }
                         _ => {
                             let bmp = it.icon_key().and_then(|k| cache.get(&format!("{k}@{px}")));
@@ -1032,40 +1186,54 @@ impl Dock {
                     }
                     // Indicateurs d'application ouverte : un point par fenêtre (3 max),
                     // une pastille allongée pour l'application au premier plan.
-                    if !it.windows.is_empty() {
-                        let active = it.windows.iter().any(|w| w.hwnd == foreground);
+                    // Les points se rejoignent en pastille quand l'appli passe au premier plan,
+                    // et apparaissent en grandissant à son ouverture.
+                    let (open, act) = fx.map_or((0.0, 0.0), |f| (f.open.value, f.active.value));
+                    if open > 0.01 {
                         let dv = bar_v0 + pad * 0.42;
-                        let dot = 2.2 * s;
-                        if active {
-                            let len = 12.0 * s;
-                            let r = to_client(uc - len / 2.0, dv - dot / 2.0, uc + len / 2.0, dv + dot / 2.0);
-                            p.fill_rr(r, dot, look.glass.accent);
-                        } else {
-                            let n = it.windows.len().min(3) as f32;
-                            for k in 0..n as usize {
-                                let du = (k as f32 - (n - 1.0) / 2.0) * dot * 2.4;
-                                let r = to_client(uc + du - dot / 2.0, dv - dot / 2.0, uc + du + dot / 2.0, dv + dot / 2.0);
-                                p.fill_rr(r, dot, look.text.with_alpha(0.7));
-                            }
+                        let dot = 2.2 * s * open;
+                        let n = it.windows.len().clamp(1, 3) as f32;
+                        let len = dot + (12.0 * s - dot) * act;
+                        let color = look.text.with_alpha(0.7).lerp(look.glass.accent, act);
+                        let gap = dot * 2.4 * (1.0 - act);
+                        for k in 0..n as usize {
+                            let du = (k as f32 - (n - 1.0) / 2.0) * gap;
+                            let w = if n > 1.0 && act < 0.999 { dot + (len - dot) * act / n } else { len };
+                            let r = to_client(uc + du - w / 2.0, dv - dot / 2.0, uc + du + w / 2.0, dv + dot / 2.0);
+                            p.fill_rr(r, dot, color);
                         }
+                    }
+                    if it.kind == Kind::App {
+                        let (x, y, w, h) = self.frame.rect(uc - size / 2.0, v0, uc + size / 2.0, v0 + size);
+                        icon_boxes.push((i, RectF::new(x, y, w, h)));
                     }
                     if hovered && it.kind == Kind::App {
                         let (ax, ay) = self.frame.to_screen(uc, bar_v0 + l.thickness);
                         anchor = Some((i, ax, ay));
                     }
-                    if hovered && !(self.preview_on && it.kind == Kind::App) {
+                    if hv_c > 0.05 && !(self.preview_on && it.kind == Kind::App) && label.as_ref().is_none_or(|l| l.3 < hv_c) {
                         let text = match (it.kind, it.windows.len()) {
                             (Kind::App, 1) => it.windows[0].title.clone(),
                             (Kind::App, n) if n > 1 => format!("{} · {n} fenêtres", it.name),
                             _ => it.name.clone(),
                         };
-                        label = Some((text, uc, v0 + size));
+                        label = Some((text, uc, v0 + size, hv_c));
                     }
                 }
             }
         }
 
         self.anchor.set(anchor);
+        *self.icon_boxes.borrow_mut() = icon_boxes;
+
+        // Applis parties : l'icône rétrécit, descend un peu et s'efface.
+        for g in &self.ghosts {
+            let t = g.t.value.clamp(0.0, 1.0);
+            let Some(b) = cache.get(&format!("{}@{px}", g.icon)) else { continue };
+            let size = icon_base * (0.45 + 0.55 * t);
+            let v0 = bar_v0 + (l.thickness - size) / 2.0 + (1.0 - t) * 6.0 * s;
+            p.bitmap(&b, to_client(g.u - size / 2.0, v0, g.u + size / 2.0, v0 + size), t * t);
+        }
 
         // Repère d'insertion : faisceau lumineux qui s'étire en apparaissant et pulse.
         let on = self.marker_on.value;
@@ -1093,21 +1261,22 @@ impl Dock {
         }
 
         // 4. Étiquette du survol (petite bulle de verre).
-        if let Some((text, uc, top)) = label {
+        if let Some((text, uc, top, shown)) = label {
             let text: String = if text.chars().count() > 48 { text.chars().take(46).collect::<String>() + "…" } else { text };
             let tw = p.measure(&text, &fonts.label) + 22.0 * s;
             let th = 26.0 * s;
-            let gap = 8.0 * s;
+            // La bulle monte de quelques pixels en apparaissant.
+            let gap = (4.0 + 4.0 * shown) * s;
             let r = if self.edge().is_vertical() { to_client(uc - th / 2.0, top + gap, uc + th / 2.0, top + gap + tw) } else { to_client(uc - tw / 2.0, top + gap, uc + tw / 2.0, top + gap + th) };
             // Reste dans la fenêtre.
             let r = RectF::new(r.x.clamp(2.0, (w as f32 - r.w - 2.0).max(2.0)), r.y.clamp(2.0, (h as f32 - r.h - 2.0).max(2.0)), r.w, r.h);
-            let opacity = self.influence.value.clamp(0.0, 1.0);
+            let opacity = (self.influence.value * shown).clamp(0.0, 1.0);
             if opacity > 0.05 {
                 let mut ls = style;
                 ls.fill_base = true;
-                ls.opacity = 0.92;
+                ls.opacity = 0.92 * opacity;
                 ls.highlights = false;
-                p.shadow(r, th / 2.0, self.eff.shadow * 0.6, 6.0 * s, (steps / 2).max(if steps > 0 { 3 } else { 0 }));
+                p.shadow(r, th / 2.0, self.eff.shadow * 0.6 * opacity, 6.0 * s, (steps / 2).max(if steps > 0 { 3 } else { 0 }));
                 p.glass(r, th / 2.0, &ls)?;
                 p.text(&text, &fonts.label, r, look.text.with_alpha(opacity));
             }
@@ -1214,7 +1383,8 @@ impl Dock {
             let (cx, cy) = r.center();
             let corner = size * 0.26;
             if m.playing {
-                p.glow(cx, cy, size * 0.95, accent.with_alpha(0.45))?;
+                let b = self.beat;
+                p.glow(cx, cy, size * (0.95 + 0.6 * b), accent.with_alpha(0.45 + 0.4 * b))?;
             }
             let key = format!("media-cover:{}", m.cover_id);
             let cover = match (cache.get(&key), m.cover.as_ref()) {
@@ -1241,7 +1411,7 @@ impl Dock {
                 p.text(if m.playing { "\u{E769}" } else { "\u{E768}" }, &fonts.media_glyph, r, white);
             }
             p.pop_clip();
-            p.stroke_rr(r, corner, accent.with_alpha(if m.playing || hot { 0.95 } else { 0.5 }), 1.5 * s);
+            p.stroke_rr(r, corner, accent.with_alpha(if m.playing || hot { 0.95 } else { 0.5 }), (1.5 + 1.5 * self.beat) * s);
 
             // Logo de l'appli source, en tout petit sous la pochette.
             if look.media_source && cover.is_some() {
@@ -1283,7 +1453,22 @@ impl Dock {
         Ok(())
     }
 
+    /// Nouvel échantillon du niveau du son : montée rapide, retombée douce.
+    /// Renvoie `true` si le halo a assez changé pour redessiner.
+    pub fn sample_beat(&mut self, peak: f32) -> bool {
+        let peak = peak.clamp(0.0, 1.0);
+        let b = if peak > self.beat { self.beat + (peak - self.beat) * 0.6 } else { self.beat * 0.82 };
+        let changed = (b - self.beat).abs() > 0.004;
+        self.beat = b;
+        changed
+    }
+
     /// `true` quand le dock est (presque) caché par le masquage automatique.
+    /// Cachée ou en train de se cacher.
+    pub fn is_leaving(&self) -> bool {
+        self.reveal.target < 0.5
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.reveal.value < 0.5
     }
@@ -1303,6 +1488,7 @@ impl Dock {
     }
 
     pub fn destroy(&mut self) {
+        crate::drop::revoke(self.content);
         self.surface = None;
         if self.appbar {
             prisme_win::appbar::unregister(self.content);

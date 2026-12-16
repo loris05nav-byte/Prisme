@@ -225,6 +225,52 @@ pub fn on_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) 
     unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL) == monitor }
 }
 
+/// Contour visible d'une fenêtre (sans les bordures invisibles de redimensionnement).
+pub fn frame_bounds(hwnd: HWND) -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    let mut r = windows::Win32::Foundation::RECT::default();
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, size_of::<windows::Win32::Foundation::RECT>() as u32).ok()? };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// Coupe (ou rétablit) les animations de Windows pour cette fenêtre (réduction, restauration).
+pub fn set_transitions(hwnd: HWND, enabled: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    let off = windows::core::BOOL::from(!enabled);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, size_of::<windows::core::BOOL>() as u32);
+    }
+}
+
+/// Place qu'occupera une fenêtre réduite une fois rouverte, à l'écran : (rectangle complet,
+/// partie visible sans les bords invisibles de redimensionnement).
+pub fn restored_frame(hwnd: HWND) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::RECT)> {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+        UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+    };
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // Fenêtre réduite : Windows prend l'écran de sa place d'avant.
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).ok().ok()?;
+        let dpi = GetDpiForWindow(hwnd);
+        let b = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        let w = mi.rcWork;
+        if wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+            return Some((RECT { left: w.left - b, top: w.top - b, right: w.right + b, bottom: w.bottom + b }, w));
+        }
+        // rcNormalPosition est relatif à la zone de travail.
+        let (n, dx, dy) = (wp.rcNormalPosition, w.left - mi.rcMonitor.left, w.top - mi.rcMonitor.top);
+        let full = RECT { left: n.left + dx, top: n.top + dy, right: n.right + dx, bottom: n.bottom + dy };
+        // shortcut: bords invisibles estimés (1 px près) ; une appli sans bords standards en garde un liseré.
+        let e = (b - 1).max(0);
+        Some((full, RECT { left: full.left + e, top: full.top, right: full.right - e, bottom: full.bottom - e }))
+    }
+}
+
 pub fn minimize(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_MINIMIZE);

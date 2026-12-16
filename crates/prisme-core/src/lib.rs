@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod color;
 pub mod config;
+pub mod date;
 pub mod layout;
 pub mod store;
 pub mod theme;

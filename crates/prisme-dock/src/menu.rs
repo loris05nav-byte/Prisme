@@ -29,6 +29,9 @@ use windows::Win32::{
 use windows::core::w;
 use windows_numerics::Matrix3x2;
 
+mod quick;
+pub use quick::{Poll, Tile};
+
 pub enum Row {
     /// Titre non cliquable (nom de l'appli), avec son icône.
     Header { text: String, icon: Option<ID2D1Bitmap1> },
@@ -37,8 +40,20 @@ pub enum Row {
     Toggle { id: usize, text: String, glyph: char, on: bool },
     /// Choix parmi plusieurs valeurs, qui défilent à chaque clic : le menu reste ouvert.
     Choice { id: usize, text: String, glyph: char, options: Vec<String>, index: usize },
+    /// Calendrier du mois : flèches, molette ou ←/→ pour changer de mois (le menu reste ouvert).
+    Calendar { year: i32, month: u32, today: (i32, u32, u32), english: bool },
     Sep,
+    /// Tuiles du panneau rapide (Wi-Fi, Bluetooth…).
+    Tiles(Vec<Tile>),
+    /// Curseur (luminosité, volume) ; `mute` : clic sur le glyphe ; `more` : bouton à droite.
+    Slider { id: usize, glyph: char, level: u8, muted: bool, mute: Option<usize>, more: Option<usize> },
+    /// Batterie et bouton des paramètres de Windows.
+    Footer { id: usize, battery: Option<u8>, charging: bool, text: String, sub: String },
 }
+
+/// Hauteur d'un calendrier (titre, jours de la semaine, 6 semaines), à l'échelle 1.
+const CAL_H: f32 = 32.0 + 22.0 + 6.0 * 30.0 + 8.0;
+const CAL_W: f32 = 7.0 * 38.0 + 32.0;
 
 pub struct Spec {
     pub rows: Vec<Row>,
@@ -55,6 +70,8 @@ pub struct Spec {
     pub win11: bool,
     pub intensity: f32,
     pub speed: f32,
+    /// Panneau rapide : état relu tant qu'il est ouvert.
+    pub poll: Option<Poll>,
 }
 
 const OPEN: f32 = 0.30;
@@ -70,6 +87,10 @@ struct Fonts {
     header: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     value: IDWriteTextFormat,
+    strong: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    big: IDWriteTextFormat,
+    tiny: IDWriteTextFormat,
 }
 
 struct State {
@@ -99,6 +120,13 @@ struct State {
     anims: Vec<Smooth>,
     /// Réglages à appliquer : (moment du clic, identifiant, valeur).
     pending: Vec<(Instant, usize, usize)>,
+    /// Souris dans la fenêtre (survol des jours et des flèches du calendrier).
+    mouse: Option<(f32, f32)>,
+    /// Sens du dernier changement de mois (glissement de la grille).
+    cal_dir: f32,
+    /// Une image à redessiner même si rien ne s'anime.
+    dirty: bool,
+    quick: quick::Quick,
 }
 
 thread_local! {
@@ -111,7 +139,7 @@ fn ease_out(t: f32, pow: i32) -> f32 {
 }
 
 fn clickable(r: &Row) -> bool {
-    !matches!(r, Row::Header { .. } | Row::Sep)
+    matches!(r, Row::Item { .. } | Row::Toggle { .. } | Row::Choice { .. } | Row::Calendar { .. })
 }
 
 impl State {
@@ -130,17 +158,19 @@ impl State {
     fn animating(&self) -> bool {
         let (open, _) = self.phases();
         open < 1.0
+            || self.dirty
             || self.closing.is_some()
             || !self.pending.is_empty()
             || !self.pill_y.settled()
             || !self.pill_h.settled()
             || !self.pill_a.settled()
             || self.anims.iter().any(|a| !a.settled())
+            || self.quick.animating()
     }
 
     /// Réglages dont le délai est écoulé (tous si `all`).
     fn due(&mut self, all: bool) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
+        let mut out: Vec<_> = self.quick.take_live().into_iter().collect();
         self.pending.retain(|&(t, id, v)| {
             let ready = all || t.elapsed().as_secs_f32() >= APPLY_DELAY;
             if ready {
@@ -194,6 +224,52 @@ impl State {
         }
     }
 
+    fn calendar(&self) -> Option<usize> {
+        self.spec.rows.iter().position(|r| matches!(r, Row::Calendar { .. }))
+    }
+
+    /// Flèches du calendrier (gauche, droite), coordonnées fenêtre.
+    fn cal_arrows(&self, i: usize) -> (RectF, RectF) {
+        let sc = self.spec.scale;
+        let r = self.panel;
+        let (top, _) = self.rows[i];
+        let s = 28.0 * sc;
+        let y = r.y + top + 2.0 * sc;
+        (RectF::new(r.x + 14.0 * sc, y, s, s), RectF::new(r.x + r.w - 14.0 * sc - s, y, s, s))
+    }
+
+    /// Mois suivant (`k` > 0) ou précédent ; 0 : retour au mois du jour.
+    fn cal_shift(&mut self, k: i32) -> bool {
+        let Some(i) = self.calendar() else { return false };
+        if let Row::Calendar { year, month, today, .. } = &mut self.spec.rows[i] {
+            let (y, m) = if k == 0 { (today.0, today.1) } else { prisme_core::date::add_months(*year, *month, k) };
+            if (y, m) == (*year, *month) {
+                return true;
+            }
+            self.cal_dir = if (y, m) > (*year, *month) { 1.0 } else { -1.0 };
+            (*year, *month) = (y, m);
+        }
+        self.anims[i].jump(0.0);
+        self.anims[i].set(1.0);
+        true
+    }
+
+    /// Clic dans le calendrier : les flèches changent de mois ; le reste ne ferme pas le menu.
+    fn cal_click(&mut self, x: f32, y: f32) -> bool {
+        let Some(i) = self.calendar() else { return false };
+        let (top, h) = self.rows[i];
+        if !self.panel.contains(x, y) || y < self.panel.y + top || y >= self.panel.y + top + h {
+            return false;
+        }
+        let (l, r) = self.cal_arrows(i);
+        if l.inflate(4.0).contains(x, y) {
+            self.cal_shift(-1);
+        } else if r.inflate(4.0).contains(x, y) {
+            self.cal_shift(1);
+        }
+        true
+    }
+
     fn finish(&mut self, id: usize) {
         if self.closing.is_none() {
             self.closing = Some((Instant::now(), id));
@@ -201,6 +277,9 @@ impl State {
     }
 
     fn choose(&mut self) {
+        if self.is_quick() {
+            return self.quick_choose();
+        }
         let Some(i) = self.hover else { return };
         if self.closing.is_some() {
             return;
@@ -233,6 +312,8 @@ impl State {
         for s in [&mut self.pill_y, &mut self.pill_h, &mut self.pill_a].into_iter().chain(self.anims.iter_mut()) {
             s.step(dt, sp);
         }
+        self.quick.step(dt, sp);
+        self.dirty = false;
         let _ = self.paint();
     }
 
@@ -278,7 +359,7 @@ impl State {
         let style = GlassStyle {
             tint: base.with_alpha(1.0),
             accent,
-            opacity: 0.93,
+            opacity: if self.is_quick() { 0.98 } else { 0.93 },
             intensity: sp.intensity.max(0.6),
             border: 1.0 * sc,
             highlights: true,
@@ -407,6 +488,10 @@ impl State {
                     let knob = if accent.luminance() > 0.55 { Rgba::new(0.10, 0.10, 0.13, 1.0) } else { WHITE };
                     p.fill_ellipse(kx, ky, kr, kr, WHITE.lerp(knob, t).with_alpha(a));
                 }
+                Row::Tiles(_) | Row::Slider { .. } | Row::Footer { .. } => self.paint_quick(&p, i, y, h, a)?,
+                Row::Calendar { year, month, today, english } => {
+                    self.paint_calendar(&p, i, y, a, (*year, *month), *today, *english)?;
+                }
                 Row::Choice { text, glyph, options, index, .. } => {
                     let t = self.anims[i].value.clamp(0.0, 1.0);
                     let value = options.get(*index).map(String::as_str).unwrap_or("");
@@ -435,6 +520,75 @@ impl State {
 }
 
 impl State {
+    /// Calendrier : mois et flèches, initiales des jours, 6 semaines ; aujourd'hui en pastille
+    /// néon. Au changement de mois, la grille glisse dans le sens du défilement.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_calendar(&self, p: &Painter, i: usize, y: f32, a: f32, (year, month): (i32, u32), today: (i32, u32, u32), english: bool) -> windows::core::Result<()> {
+        let sc = self.spec.scale;
+        let r = self.panel;
+        let text_c = self.spec.text;
+        let accent = self.spec.accent.with_alpha(1.0);
+        let t = self.anims[i].value.clamp(0.0, 1.0);
+        let shift = (1.0 - t) * 22.0 * sc * self.cal_dir;
+        let mouse = self.mouse.unwrap_or((-1.0, -1.0));
+
+        // Titre et flèches.
+        let months: [&str; 12] = if english {
+            ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+        } else {
+            ["JANVIER", "FÉVRIER", "MARS", "AVRIL", "MAI", "JUIN", "JUILLET", "AOÛT", "SEPTEMBRE", "OCTOBRE", "NOVEMBRE", "DÉCEMBRE"]
+        };
+        let title = format!("{} {year}", months[(month as usize).clamp(1, 12) - 1]);
+        let tw = p.measure(&title, &self.fonts.header);
+        let (cx, _) = r.center();
+        let tc = text_c.lerp(accent, 0.55).lerp(WHITE, if self.spec.light { 0.0 } else { 0.25 });
+        p.text(&title, &self.fonts.header, RectF::new(cx - tw / 2.0 + shift * 0.5, y + 2.0 * sc, tw + 2.0, 28.0 * sc), tc.with_alpha(a * (0.35 + 0.65 * t)));
+        let (la, ra) = self.cal_arrows(i);
+        for (rect, glyph) in [(la, '\u{E76B}'), (ra, '\u{E76C}')] {
+            let hot = rect.inflate(4.0).contains(mouse.0, mouse.1);
+            if hot {
+                let (gx, gy) = rect.center();
+                p.glow(gx, gy, rect.w * 0.7, accent.with_alpha(0.40 * a))?;
+                p.stroke_rr(rect, rect.h / 2.0, accent.with_alpha(0.7 * a), 1.0 * sc);
+            }
+            let c = if hot { WHITE } else { text_c.with_alpha(0.7) };
+            p.text(&glyph.to_string(), &self.fonts.glyph, rect, c.with_alpha(c.a * a));
+        }
+
+        // Grille.
+        let x0 = r.x + 16.0 * sc;
+        let cw = (r.w - 32.0 * sc) / 7.0;
+        let ch = 30.0 * sc;
+        let wy = y + 32.0 * sc;
+        let letters: [&str; 7] = if english { ["S", "M", "T", "W", "T", "F", "S"] } else { ["L", "M", "M", "J", "V", "S", "D"] };
+        for (k, l) in letters.iter().enumerate() {
+            p.text(l, &self.fonts.value, RectF::new(x0 + k as f32 * cw, wy, cw, 22.0 * sc), accent.lerp(text_c, 0.4).with_alpha(0.75 * a));
+        }
+        let gy = wy + 24.0 * sc;
+        let ga = a * t;
+        for (k, (dy, dm, dd)) in prisme_core::date::grid(year, month, !english).into_iter().enumerate() {
+            let cell = RectF::new(x0 + (k % 7) as f32 * cw + shift, gy + (k / 7) as f32 * ch, cw, ch);
+            let (ccx, ccy) = cell.center();
+            let rad = (cw.min(ch) * 0.44).max(1.0);
+            let label = dd.to_string();
+            if (dy, dm, dd) == today {
+                p.glow(ccx, ccy, rad * 1.9, accent.with_alpha(0.45 * ga))?;
+                let g = p.linear(ccx, ccy - rad, ccx, ccy + rad, &[(0.0, accent.lerp(WHITE, 0.25).with_alpha(ga)), (1.0, accent.with_alpha(ga))])?;
+                p.fill_rr_with(RectF::new(ccx - rad, ccy - rad, rad * 2.0, rad * 2.0), rad, &g);
+                let on = if accent.luminance() > 0.55 { Rgba::new(0.08, 0.08, 0.11, 1.0) } else { WHITE };
+                p.text(&label, &self.fonts.value, cell, on.with_alpha(ga));
+                continue;
+            }
+            if cell.contains(mouse.0, mouse.1) {
+                p.stroke_rr(RectF::new(ccx - rad, ccy - rad, rad * 2.0, rad * 2.0), rad, accent.with_alpha(0.6 * ga), 1.0 * sc);
+            }
+            let weekend = if english { k % 7 == 0 || k % 7 == 6 } else { k % 7 >= 5 };
+            let alpha = if dm != month { 0.26 } else if weekend { 0.62 } else { 0.92 };
+            p.text(&label, &self.fonts.value, cell, text_c.with_alpha(alpha * ga));
+        }
+        Ok(())
+    }
+
     /// Icône (ou glyphe) et libellé d'une ligne cliquable. `reserve` : place gardée à droite.
     #[allow(clippy::too_many_arguments)]
     fn label(
@@ -492,9 +646,19 @@ pub fn last_right() -> bool {
     RIGHT.with(|r| r.get())
 }
 
+/// Un menu est affiché (ou se ferme).
+pub fn is_open() -> bool {
+    MENU.with(|m| m.try_borrow().map_or(true, |g| g.is_some()))
+}
+
+/// Ferme le menu affiché.
+pub fn close() {
+    with(|s| s.finish(0));
+}
+
 pub fn run(gpu: Gpu, spec: Spec, act: &mut dyn FnMut(usize, usize)) -> usize {
     RIGHT.with(|r| r.set(false));
-    if spec.rows.iter().all(|r| !clickable(r)) {
+    if is_open() || (spec.poll.is_none() && spec.rows.iter().all(|r| !clickable(r))) {
         return 0;
     }
     let Some(hwnd) = create(gpu, spec) else { return 0 };
@@ -594,6 +758,10 @@ fn create(gpu: Gpu, spec: Spec) -> Option<HWND> {
         header: text_format_leading(&gpu, display, 12.0 * sc, DWRITE_FONT_WEIGHT_BOLD).ok()?,
         glyph: text_format(&gpu, glyphs, 14.0 * sc, DWRITE_FONT_WEIGHT_NORMAL).ok()?,
         value: text_format(&gpu, ui, 12.0 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD).ok()?,
+        strong: text_format_leading(&gpu, ui, 12.0 * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD).ok()?,
+        small: text_format_leading(&gpu, ui, 10.5 * sc, DWRITE_FONT_WEIGHT_NORMAL).ok()?,
+        big: text_format(&gpu, glyphs, 17.0 * sc, DWRITE_FONT_WEIGHT_NORMAL).ok()?,
+        tiny: text_format(&gpu, glyphs, 10.5 * sc, DWRITE_FONT_WEIGHT_NORMAL).ok()?,
     };
 
     // Mise en page : hauteurs des lignes et largeur du texte le plus long.
@@ -624,6 +792,14 @@ fn create(gpu: Gpu, spec: Spec) -> Option<HWND> {
                     let widest = options.iter().map(|o| p.measure(o, &fonts.text)).fold(0.0, f32::max);
                     text_w = text_w.max(p.measure(text, &fonts.text) + widest + 48.0 * sc);
                     36.0 * sc
+                }
+                Row::Calendar { .. } => {
+                    text_w = text_w.max(CAL_W * sc - 82.0 * sc);
+                    CAL_H * sc
+                }
+                Row::Tiles(_) | Row::Slider { .. } | Row::Footer { .. } => {
+                    text_w = text_w.max((quick::WIDTH - 82.0) * sc);
+                    quick::height(r).unwrap_or(0.0) * sc
                 }
             };
             rows.push((y, h));
@@ -665,6 +841,7 @@ fn create(gpu: Gpu, spec: Spec) -> Option<HWND> {
         return None;
     };
     let now = Instant::now();
+    let quick = quick::Quick::new(&spec.rows);
     let mut state = State {
         hwnd,
         gpu,
@@ -686,6 +863,10 @@ fn create(gpu: Gpu, spec: Spec) -> Option<HWND> {
         buttons_down: [true; 3],
         anims: Vec::new(),
         pending: Vec::new(),
+        mouse: None,
+        cal_dir: 1.0,
+        dirty: false,
+        quick,
     };
     state.anims = state
         .spec
@@ -693,6 +874,7 @@ fn create(gpu: Gpu, spec: Spec) -> Option<HWND> {
         .iter()
         .map(|r| match r {
             Row::Toggle { on, .. } => Smooth::new(if *on { 1.0 } else { 0.0 }, 18.0),
+            Row::Slider { level, .. } => Smooth::new(*level as f32 / 100.0, 30.0),
             _ => Smooth::new(1.0, 14.0),
         })
         .collect();
@@ -726,22 +908,48 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let (x, y) = client_xy(lp);
                 let h = s.row_at(x, y);
                 s.set_hover(h);
+                s.mouse = Some((x, y));
+                s.quick_hover(s.mouse);
+                s.dirty |= s.calendar().is_some();
                 Some(0)
             }
             WM_MOUSELEAVE => {
                 s.tracking = false;
                 s.set_hover(None);
+                s.mouse = None;
+                s.quick_hover(None);
+                s.dirty |= s.calendar().is_some();
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+                if s.is_quick() {
+                    s.quick_wheel(delta as i32);
+                } else if delta != 0 {
+                    s.cal_shift(if delta > 0 { -1 } else { 1 });
+                }
                 Some(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 let (x, y) = client_xy(lp);
                 if !s.panel.contains(x, y) {
                     s.finish(0);
+                } else if msg == WM_LBUTTONDOWN && s.quick_press(x, y) {
+                    unsafe { SetCapture(hwnd) };
                 }
                 Some(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (x, y) = client_xy(lp);
+                if s.is_quick() {
+                    if msg == WM_LBUTTONUP {
+                        s.quick_release(x, y);
+                    }
+                    return Some(0);
+                }
+                if msg == WM_LBUTTONUP && s.cal_click(x, y) {
+                    return Some(0);
+                }
                 let h = s.row_at(x, y);
                 RIGHT.with(|r| r.set(msg == WM_RBUTTONUP));
                 if h.is_some() {
@@ -752,10 +960,26 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 match VIRTUAL_KEY(wp.0 as u16) {
+                    // Win+A referme le panneau ; Win seule ouvre Démarrer, ce qui le ferme aussi.
+                    VK_LWIN | VK_RWIN if s.is_quick() => {}
+                    VK_UP if s.quick_key(Some((0, -1))) => {}
+                    VK_DOWN if s.quick_key(Some((0, 1))) => {}
+                    VK_LEFT if s.quick_key(Some((-1, 0))) => {}
+                    VK_RIGHT if s.quick_key(Some((1, 0))) => {}
+                    VK_TAB if s.quick_key(None) => {}
                     VK_ESCAPE | VK_MENU | VK_LWIN | VK_RWIN => s.finish(0),
                     VK_UP => s.step_hover(-1),
                     VK_DOWN | VK_TAB => s.step_hover(1),
                     VK_RETURN | VK_SPACE => s.choose(),
+                    VK_LEFT | VK_PRIOR => {
+                        s.cal_shift(-1);
+                    }
+                    VK_RIGHT | VK_NEXT => {
+                        s.cal_shift(1);
+                    }
+                    VK_HOME => {
+                        s.cal_shift(0);
+                    }
                     _ => {}
                 }
                 Some(0)
@@ -767,6 +991,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 Some(0)
             }
             WM_TIMER => {
+                s.quick_poll();
                 // Clic ailleurs, même si Windows a refusé de donner le focus au menu.
                 let mut pt = POINT::default();
                 unsafe {
@@ -787,6 +1012,11 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
     })
     .flatten();
+    if msg == WM_LBUTTONUP {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     match handled {
         Some(r) => LRESULT(r),
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

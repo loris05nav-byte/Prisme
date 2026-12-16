@@ -227,6 +227,21 @@ pub struct DockSettings {
     pub wheel_volume: bool,
     /// Bouton ⌃ : les applis de la zone de notification (Discord, OneDrive…) dans un menu du thème.
     pub tray: bool,
+    /// Icônes réseau, volume et batterie ; un clic ouvre le panneau rapide.
+    pub status_icons: bool,
+    /// Win+A ouvre le panneau rapide du thème (sinon, celui de Windows).
+    pub quick_panel: bool,
+    /// Clic sur l'horloge : calendrier du thème (sinon, le panneau de Windows).
+    pub calendar: bool,
+    /// Molette sur l'icône d'une appli qui joue du son : volume de cette appli seulement.
+    pub app_volume: bool,
+    /// Le halo du lecteur de musique bat au rythme du son.
+    pub audio_glow: bool,
+    /// Réduire ou rouvrir une appli depuis le dock : la fenêtre est aspirée dans son icône
+    /// (ou en jaillit), à la place de l'animation de Windows.
+    pub genie: bool,
+    /// Une nouvelle fenêtre d'appli est révélée par un faisceau qui la balaie depuis le dock.
+    pub appear: bool,
     /// Lecteur de musique dans la barre (média en cours de Windows).
     pub media_player: bool,
     /// Titre et artiste à côté de la pochette.
@@ -254,6 +269,14 @@ pub struct DockSettings {
     pub clock_seconds: bool,
 }
 
+impl DockSettings {
+    /// L'espace de la barre est réservé : demandé, ou barre jamais flottante (collée au bord,
+    /// les fenêtres agrandies s'arrêtent au-dessus comme avec la barre Windows).
+    pub fn reserves(&self) -> bool {
+        self.reserve_space || self.float_when == FloatWhen::Never
+    }
+}
+
 impl Default for DockSettings {
     fn default() -> Self {
         Self {
@@ -274,6 +297,13 @@ impl Default for DockSettings {
             maximize_apps: false,
             wheel_volume: true,
             tray: false,
+            status_icons: true,
+            quick_panel: true,
+            calendar: true,
+            app_volume: true,
+            audio_glow: true,
+            genie: true,
+            appear: true,
             media_player: true,
             media_title: true,
             media_source: true,

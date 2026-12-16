@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "prisme-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
  "toml",
@@ -1464,18 +1464,19 @@ dependencies = [
 
 [[package]]
 name = "prisme-dock"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "prisme-core",
  "prisme-render",
  "prisme-win",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 
 [[package]]
 name = "prisme-render"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "prisme-core",
  "windows",
@@ -1484,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "prisme-settings"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "eframe",
  "prisme-core",
@@ -1495,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "prisme-win"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "prisme-core",
  "windows",

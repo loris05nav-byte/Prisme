@@ -53,8 +53,9 @@ pub fn apply(hwnd: HWND, kind: Backdrop, tint: u32) -> bool {
         let state = match kind {
             Backdrop::None => 0,
             Backdrop::Tint => 2,
-            Backdrop::Blur => 3,
-            Backdrop::Acrylic => 4,
+            // Windows 11 n'affiche plus le flou simple : il peint la fenêtre en noir.
+            Backdrop::Blur if windows_build() < 22000 => 3,
+            Backdrop::Blur | Backdrop::Acrylic => 4,
         };
         let mut policy = AccentPolicy { state, flags: 2, gradient: tint, animation: 0 };
         let mut data = CompositionData { attribute: 19, data: &mut policy as *mut _ as *mut _, size: size_of::<AccentPolicy>() };

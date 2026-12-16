@@ -11,6 +11,9 @@ mod app;
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
+mod drop;
+mod genie;
+#[cfg(windows)]
 mod geom;
 #[cfg(windows)]
 mod guardian;
@@ -65,9 +68,10 @@ fn main() {
     }
 
     unsafe {
-        use windows::Win32::{System::Com::*, UI::HiDpi::*};
+        use windows::Win32::UI::HiDpi::*;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // OLE (et non seulement COM) : le dock est une cible de glisser-déposer.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     enable_dark_menus();
 
@@ -85,6 +89,12 @@ fn main() {
     message_loop(&store);
     app::shutdown();
     paths::log("Prisme arrêté proprement");
+    // Fin immédiate : libérés pendant le déchargement des DLL, les objets Direct2D encore en vie
+    // dans les `thread_local` font planter le processus (exception 0x87A). Tout est déjà restauré.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
 }
 
 /// Boucle de messages qui attend aussi les modifications du dossier de configuration :

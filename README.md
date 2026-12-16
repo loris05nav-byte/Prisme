@@ -59,6 +59,11 @@ Avec les réglages installés par la commande :
   indicateur animé.
 - **Icônes cachées** (option) : un bouton ⌃ liste les applications de la zone de notification
   (Discord, OneDrive…) ; clic pour ouvrir, clic droit pour l'emplacement ou forcer la fermeture.
+- **Centre de contrôle** : Win+A (ou les icônes Wi-Fi, son et batterie de la barre) ouvre un
+  panneau dans le thème : Wi-Fi, Bluetooth, mode avion, luminosité, volume, batterie.
+- **Calendrier** : un clic sur l'horloge ouvre le calendrier du mois.
+- **Animations des fenêtres** : une nouvelle fenêtre est révélée par un faisceau lumineux ; réduite,
+  elle est aspirée dans son icône et en ressort.
 
 Un clic sur le bouton ⚙ ouvre les **réglages rapides** (barre flottante, pleine largeur, alignement,
 horloge, lecteur…, appliqués en direct). Le clic droit sur une icône ouvre son menu (fenêtres, épingler,

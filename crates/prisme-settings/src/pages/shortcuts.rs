@@ -8,6 +8,10 @@ pub fn show(_s: &mut Settings, ui: &mut Ui) {
         line(ui, "Ctrl + Alt + Maj + R", "Restaure immédiatement la barre des tâches Windows (fonctionne même si le dock est figé).");
     });
     ui.add_space(12.0);
+    card(ui, "Clavier", |ui| {
+        line(ui, "Win + A", "Centre de contrôle du thème : Wi-Fi, Bluetooth, luminosité, volume (réglable dans Barre des tâches).");
+    });
+    ui.add_space(12.0);
     card(ui, "Souris", |ui| {
         line(ui, "Clic", "Ouvre l'application, ou l'active / la réduit si elle est ouverte. Plusieurs fenêtres : passe à la suivante.");
         line(ui, "Clic du milieu", "Ouvre une nouvelle instance.");

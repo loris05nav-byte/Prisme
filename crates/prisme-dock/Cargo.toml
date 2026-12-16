@@ -17,3 +17,4 @@ prisme-win.workspace = true
 prisme-render.workspace = true
 windows.workspace = true
 windows-numerics = "0.3.1"
+windows-core = "0.62.2"  # requis par #[implement] (cible de glisser-déposer)

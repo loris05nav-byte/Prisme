@@ -1,6 +1,7 @@
 //! Contenu du dock : bouton Démarrer, applications épinglées et ouvertes, horloge, paramètres.
 
 use prisme_core::{Align, Config};
+use prisme_win::quick::{Net, Status};
 use prisme_win::windows_list::WindowInfo;
 use std::collections::HashMap;
 
@@ -17,6 +18,8 @@ pub enum Kind {
     Media,
     /// Bouton ⌃ des applis de la zone de notification.
     Tray,
+    /// Réseau, volume et batterie : ouvre le panneau rapide.
+    Status,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,8 +164,11 @@ pub fn build(config: &Config, windows: &[WindowInfo], media: Option<&str>, resol
     if d.tray {
         out.push(Item::button(Kind::Tray, "Icônes cachées"));
     }
-    if d.show_clock || d.show_settings_button {
+    if d.status_icons || d.show_clock || d.show_settings_button {
         out.push(Item::button(Kind::Separator, ""));
+    }
+    if d.status_icons {
+        out.push(Item::button(Kind::Status, "Panneau rapide (Win+A)"));
     }
     if d.show_clock {
         out.push(Item::button(Kind::Clock, "Date et heure"));
@@ -170,6 +176,49 @@ pub fn build(config: &Config, windows: &[WindowInfo], media: Option<&str>, resol
     if d.show_settings_button {
         out.push(Item::button(Kind::Settings, "Paramètres de Prisme"));
     }
+    out
+}
+
+/// Glyphe du réseau utilisé.
+pub fn net_glyph(n: Net) -> char {
+    match n {
+        Net::None => '\u{F384}',
+        Net::Wired => '\u{E839}',
+        Net::Wifi(0 | 1) => '\u{E872}',
+        Net::Wifi(2) => '\u{E873}',
+        Net::Wifi(3) => '\u{E874}',
+        Net::Wifi(_) => '\u{E701}',
+    }
+}
+
+pub fn volume_glyph(level: u8, muted: bool) -> char {
+    match level {
+        _ if muted => '\u{E74F}',
+        0 => '\u{E992}',
+        1..=33 => '\u{E993}',
+        34..=66 => '\u{E994}',
+        _ => '\u{E995}',
+    }
+}
+
+/// Pile par paliers de 10 %, avec un éclair en charge.
+pub fn battery_glyph(level: u8, plugged: bool) -> char {
+    let k = (level.min(100) as u32 + 5) / 10;
+    let code = match (plugged, k) {
+        (false, 10) => 0xE83F,
+        (false, _) => 0xE850 + k,
+        (true, 10) => 0xEA93,
+        (true, 9) => 0xE83E,
+        (true, _) => 0xE85A + k,
+    };
+    char::from_u32(code).unwrap_or('\u{E83F}')
+}
+
+/// Glyphes du bouton d'état, dans l'ordre : réseau, volume, batterie.
+pub fn status_glyphs(s: &Status) -> Vec<char> {
+    let mut out = vec![if s.airplane() && s.net == Net::None { '\u{E709}' } else { net_glyph(s.net) }];
+    out.extend(s.volume.map(|(v, m)| volume_glyph(v, m)));
+    out.extend(s.battery.map(|b| battery_glyph(b, s.plugged)));
     out
 }
 

@@ -162,6 +162,15 @@ pub fn release() {
 }
 
 /// Disparition immédiate (menu ouvert, icône déplacée…), en fondu.
+/// Sans fondu : avant une animation qui bloque le fil (effet aspirateur).
+pub fn hide_now() {
+    with(|s| {
+        if s.visible {
+            s.hide_now();
+        }
+    });
+}
+
 pub fn hide() {
     with(|s| {
         if s.visible && s.hiding.is_none() {
