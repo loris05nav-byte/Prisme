@@ -4,8 +4,8 @@ Dock et barre des tâches de remplacement pour **Windows 10 et 11** (64 bits), �
 Verre rendu par le GPU, animations fluides, consommation minimale, et la barre Windows
 d'origine toujours récupérable.
 
-> Projet indépendant, inspiré du concept de Lucent Obsidian (MIT) sans en reprendre le code ni
-> l'identité graphique.
+> Projet indépendant, inspiré du concept de Lucent-Obsidian. Une petite partie de son code (MIT) est
+> reprise, voir [CREDITS.md](CREDITS.md).
 
 ## Installation : une seule commande
 
@@ -116,33 +116,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 Remet la barre Windows en place, puis supprime le démarrage automatique, les raccourcis, les
 exécutables et la configuration.
 
-## Compiler soi-même
-
-Seulement pour modifier le code. Il faut [Rust](https://rustup.rs) et, sous Windows, les
-« Visual Studio Build Tools » (composant *Desktop development with C++*, proposé par
-`rustup-init.exe`).
-
-```powershell
-cargo build --release -p prisme-dock -p prisme-settings
-cargo test -p prisme-core
-```
-
-Les exécutables sont dans `target\release\`. Plus de détails : [docs/INSTALLATION.md](docs/INSTALLATION.md).
-
-## Organisation du code
-
-| Crate | Rôle |
-|---|---|
-| `prisme-core` | Configuration, thèmes, stockage atomique, géométrie et animations. Sans dépendance Windows, testé sur toute plateforme. |
-| `prisme-win` | Intégration Windows : barre des tâches, appbar, fenêtres ouvertes, icônes, écrans, démarrage automatique. |
-| `prisme-render` | Rendu : Direct3D 11 + DirectComposition + Direct2D/DirectWrite, peinture du verre. |
-| `prisme-dock` | L'exécutable du dock (un dock par écran) et son gardien. |
-| `prisme-settings` | L'application de paramètres. |
-
-Documentation : [paramètres](docs/PARAMETRES.md) · [récupération](docs/RECUPERATION.md) ·
-[architecture](docs/ARCHITECTURE.md) · [performances](docs/PERFORMANCES.md) ·
-[feuille de route](docs/FEUILLE_DE_ROUTE.md)
+Documentation : [paramètres](docs/PARAMETRES.md) · [récupération](docs/RECUPERATION.md)
 
 ## Licence
 
-MIT, voir [LICENSE](LICENSE).
+**À partir de la 0.1.8**, Prisme est un logiciel propriétaire : © 2026 loris05nav-byte, tous droits
+réservés. La version gratuite s'utilise librement et sans limite de temps. Il n'est pas permis de
+revendre Prisme, de le redistribuer modifié ou de contourner Prisme Pro.
+
+**Jusqu'à la 0.1.7**, le code était publié sous licence MIT. Ce code, présent dans ce dépôt, le
+reste : voir [LICENSE](LICENSE). Celui des versions suivantes n'est pas public.
+
+Une partie de la lecture du presse-papiers vient de Lucent-Obsidian (Ayoub-Yone, licence MIT) :
+texte complet dans [CREDITS.md](CREDITS.md).
