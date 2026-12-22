@@ -68,7 +68,7 @@ align = "left"
 margin = 0.0
 float_when = "app-open"
 float_autohide = true
-maximize_apps = true
+maximize_apps = false
 import_windows_pins = true
 '@
         [IO.File]::WriteAllText($cfg, $preset, (New-Object Text.UTF8Encoding $false))

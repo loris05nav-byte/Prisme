@@ -17,6 +17,7 @@ Get-Process prisme-dock -ErrorAction SilentlyContinue | Stop-Process -Force
 if (Test-Path $dock) { Start-Process $dock -ArgumentList '--restore-taskbar' -Wait }
 
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Prisme -ErrorAction SilentlyContinue
+Remove-Item 'HKCU:\Software\Classes\.prisme-bureau', 'HKCU:\Software\Classes\Prisme.prisme-bureau' -Recurse -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $startMenu 'Prisme.lnk'), (Join-Path $startMenu 'Parametres de Prisme.lnk') -ErrorAction SilentlyContinue
 Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $env:APPDATA 'Prisme'), (Join-Path $env:LOCALAPPDATA 'Prisme') -Recurse -Force -ErrorAction SilentlyContinue
