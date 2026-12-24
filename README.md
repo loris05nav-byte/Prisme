@@ -66,27 +66,40 @@ Avec les réglages installés par la commande :
 - **Recherche rapide** : Alt+Espace, deux lettres, Entrée. Elle ouvre applications et fichiers du
   bureau, fait les calculs (`45*12`), convertit (`20 usd en eur`), pose un rappel (`rappel 18h pizza`) et
   obéit (`verrouiller`, `vider la corbeille`).
+- **Capture rapide** : Win + Alt + S, tracez une zone ; l'image est copiée et reste dans un coin de
+  l'écran, à glisser dans une application.
+- **Volume et luminosité** : les touches du clavier affichent une jauge dans le thème.
 - **Corbeille dans la barre** : glissez-y un fichier, il part.
 - **Espaces d'applis** : une seule icône ouvre toutes les applis d'un usage.
 - **Mode concentration** : la barre se cache, un minuteur démarre, les widgets s'estompent.
 - **Raccourcis au choix** : cacher la barre, changer de page, mettre la musique en pause…
 - **Ambiances** (Pro) : Travail, Jeu, Nuit. Un clic change fond, couleurs, barre et widgets ; aussi
   selon l'heure ou l'application ouverte. Tout votre bureau tient dans un fichier à envoyer à vos amis.
+- **Îlot vivant** (Pro) : une bulle en haut de l'écran montre la musique, le minuteur et les
+  appareils Bluetooth qui se connectent ; elle s'ouvre au survol.
+- **Alt + Tab du thème** (Pro) : de grands aperçus vivants pour passer d'une fenêtre à l'autre.
+- **Fenêtres bien rangées** (Pro) : des zones s'allument quand on déplace une fenêtre avec Maj, et
+  un clic remet en place toute une disposition.
+- **Thèmes à partager** (Pro) : couleurs, verre et fond dans un code à coller. Le recevoir est gratuit.
+- **Fond qui suit la souris** (Pro) : un léger mouvement qui donne de la profondeur.
+- **Bilan de la semaine** (Pro, à activer) : votre temps par application et votre musique sur une
+  carte à montrer. Tout reste sur votre PC.
 - **Menu Démarrer** (Pro) : la touche Windows ouvre un menu dans le thème, avec les épinglés, les
   applis et fichiers récents, toutes les applis et la recherche dès qu'on tape.
 - **Fond vivant** (Pro) : il suit le coucher du soleil, et il pleut ou neige dessus comme dehors.
 - **Visualiseur** (Pro) : des ondes de lumière dans la barre au rythme de la musique.
 - **Piles de fichiers** (Pro) : les fichiers du bureau réunis par type, dépliés d'un clic.
 - **Historique du presse-papiers** (Pro, à activer) : recherche et épinglage, sans rien envoyer.
-- **Widgets du bureau** : horloge et notes ; avec Pro, calendrier, musique, système, minuteur,
+- **Widgets du bureau** : horloge, notes et tâches ; avec Pro, calendrier, musique, système, minuteur,
   photos, météo animée, paroles, bilan de la journée et extinction programmée. Trois tailles ;
   on les déplace, et on en pose un sur un autre pour les empiler.
 - **Fond d'écran** : 22 fonds animés, dont 5 gratuits, ou une image à vous, derrière les icônes du
   bureau. Un fond animé se télécharge quand on le choisit dans la page Apparence (5 à 50 Mo) ; la vidéo se met en pause dès que des fenêtres
   cachent le bureau. Avec Pro, elle bat avec la musique.
 - **Calendrier** : un clic sur l'horloge ouvre le calendrier du mois.
-- **Animations des fenêtres** (Pro) : un faisceau de lumière parcourt une nouvelle fenêtre ; réduite,
-  elle est aspirée dans son icône et en ressort.
+- **Animations des fenêtres** (Pro) : une nouvelle fenêtre s'ouvre dans un cadre de lumière ; réduite,
+  elle plonge en 3D dans son icône et en ressort ; fermée, elle bascule et s'efface. Le style « Aspirateur »
+  d'origine reste au choix.
 
 Un clic sur le bouton ⚙ ouvre les **réglages rapides** (barre flottante, pleine largeur, alignement,
 horloge, lecteur…, appliqués en direct). Le clic droit sur une icône ouvre son menu (fenêtres, épingler,
