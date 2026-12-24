@@ -26,7 +26,7 @@ Aucun outil à installer avant, aucun droit administrateur nécessaire. La comma
 5. lance le dock.
 
 Ensuite, Prisme **se met à jour tout seul** : il cherche une nouvelle version au démarrage puis toutes
-les 6 heures et l'installe en conservant vos réglages. Pour l'empêcher : Paramètres → Général →
+les 10 minutes et l'installe en conservant vos réglages. Pour l'empêcher : Paramètres → Général →
 Mises à jour. La même commande permet aussi de mettre à jour à la main.
 
 Configuration requise : Windows 10 version 1803 ou plus récente, ou Windows 11, en 64 bits. La
