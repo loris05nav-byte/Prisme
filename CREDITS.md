@@ -27,6 +27,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## Open-Meteo
+## Météo
 
-Données du widget Météo : [Open-Meteo.com](https://open-meteo.com), licence CC BY 4.0.
+- Prévisions : [MET Norway](https://www.met.no/en), licence [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.fr).
+  Prisme résume les heures en journées et simplifie les symboles du ciel. MET Norway ne parraine pas Prisme.
+- Recherche de ville : [Photon](https://photon.komoot.io), données © les contributeurs d'[OpenStreetMap](https://www.openstreetmap.org/copyright), licence ODbL.
