@@ -68,6 +68,10 @@ Avec les réglages installés par la commande :
   obéit (`verrouiller`, `vider la corbeille`).
 - **Capture rapide** : Win + Alt + S, tracez une zone ; l'image est copiée et reste dans un coin de
   l'écran, à glisser dans une application.
+- **Copier le texte à l'écran** : Win + Alt + X, tracez une zone ; le texte d'une image ou d'une vidéo est copié,
+  sans rien envoyer. **Pipette** : Win + Alt + C copie la couleur d'un point.
+- **Fenêtre toujours devant** (Win + Alt + P), **PC gardé éveillé**, **fonds qui changent tout seuls** et widget
+  **Compte à rebours**.
 - **Volume et luminosité** : les touches du clavier affichent une jauge dans le thème.
 - **Corbeille dans la barre** : glissez-y un fichier, il part.
 - **Espaces d'applis** : une seule icône ouvre toutes les applis d'un usage.
@@ -93,7 +97,7 @@ Avec les réglages installés par la commande :
 - **Widgets du bureau** : horloge, notes et tâches ; avec Pro, calendrier, musique, système, minuteur,
   photos, météo animée, paroles, bilan de la journée et extinction programmée. Trois tailles ;
   on les déplace, et on en pose un sur un autre pour les empiler.
-- **Fond d'écran** : 22 fonds animés, dont 5 gratuits, ou une image à vous, derrière les icônes du
+- **Fond d'écran** : 24 fonds animés, dont 6 gratuits, ou une image à vous, derrière les icônes du
   bureau. Un fond animé se télécharge quand on le choisit dans la page Apparence (5 à 50 Mo) ; la vidéo se met en pause dès que des fenêtres
   cachent le bureau. Avec Pro, elle bat avec la musique.
 - **Calendrier** : un clic sur l'horloge ouvre le calendrier du mois.
